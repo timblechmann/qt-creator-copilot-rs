@@ -1,0 +1,32 @@
+[package]
+name = "qtc-copilotrs-agent"
+version = "0.1.0"
+edition = "2021"
+description = "GitHub Copilot agent for the Qt Creator CopilotRs plugin"
+license = "MIT"
+homepage = "https://github.com/timblechmann/qt-creator-copilot-rs"
+
+[dependencies]
+directories = "6"
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls-no-provider"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+uuid = { version = "1", features = ["v4"] }
+
+# aws-lc-sys fails to build on Windows, so use ring there instead.
+[target.'cfg(windows)'.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[target.'cfg(not(windows))'.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time", "net"] }

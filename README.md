@@ -1,0 +1,56 @@
+# GitHub Copilot for Qt Creator
+
+Inline code-completion suggestions from GitHub Copilot directly in the
+Qt Creator code editor. Stop typing for a moment at the cursor position and
+a suggestion appears as ghost text: press **Tab** to accept it, or use
+*Next/Previous Copilot Suggestion* to cycle through alternatives.
+
+Under the hood, a small Rust service handles signing in to GitHub and
+talking to the Copilot service.
+
+> This plugin is experimental, as with most tools based on Generative AI.
+
+## Requirements
+
+- Qt Creator 21.0 or newer
+- An active GitHub Copilot [subscription](https://github.com/features/copilot)
+
+## Installing
+
+Install the plugin from the Qt Creator extension registry
+(*Settings ⇒ Extensions*), or download a release archive from
+[GitHub Releases](https://github.com/timblechmann/qt-creator-copilot-rs/releases)
+and install it from file in the same dialog. Then enable **CopilotRs** in the
+extensions list and restart Qt Creator.
+
+This plugin can be installed alongside Qt's built-in Copilot plugin, but
+enable only one of them at a time to avoid duplicate suggestions.
+
+## Getting started
+
+1. Open *Settings ⇒ AI ⇒ Copilot (Rust)*.
+2. Click **Sign In** and follow the instructions in your browser to authorize
+   access with your GitHub account.
+3. Tick **Enable Copilot** and close the settings.
+
+A Copilot toggle appears in the status bar, from where you can enable or
+disable suggestions at any time. You can also enable Copilot per project
+from the project's settings.
+
+## Settings
+
+- **Auto request** — request a suggestion automatically 500 ms after you stop
+  typing (on by default). When off, trigger one manually with
+  *Request Copilot Suggestion*.
+- **GitHub Enterprise URL** — for GitHub Enterprise Server instances.
+- **Proxy / Reject unauthorized** — use a proxy server for the connection,
+  and whether to accept certificates the proxy presents.
+
+Your code context is sent to GitHub's Copilot service to produce suggestions.
+Sign out any time from the settings page; this removes your stored sign-in.
+
+## License
+
+The plugin is available under the [GPL-3.0 license with the Qt GPL
+exception](LICENSE); the Rust service is licensed under
+[MIT](rust/LICENSE-MIT).

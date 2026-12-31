@@ -1,0 +1,20 @@
+{
+    "Id" : "copilotrs",
+    "DisplayName" : "GitHub Copilot (Rust)",
+    "Name" : "CopilotRs",
+    "Version" : "${COPILOTRS_VERSION}",
+    "CompatVersion" : "${IDE_VERSION_COMPAT}",
+    "Experimental" : true,
+    "VendorId" : "timblechmann",
+    "Vendor" : "Tim Blechmann",
+    "Copyright" : "(C) Tim Blechmann; Copyright (C) The Qt Company Ltd. and other contributors.",
+    "License" : [ "GNU General Public License Usage",
+                  "",
+                  "This plugin may be used under the terms of the GNU General Public License version 3 as published by the Free Software Foundation with exceptions as appearing in the file LICENSE.GPL3-EXCEPT included in the packaging of this plugin. Please review the following information to ensure the GNU General Public License requirements will be met: https://www.gnu.org/licenses/gpl-3.0.html."
+    ],
+    "Description" : "View suggestions from GitHub Copilot in code editor (Rust agent reimplementation).",
+    "LongDescription" : ${LONG_DESCRIPTION},
+    "Url" : "https://github.com/timblechmann/qt-creator-copilot-rs",
+    "DocumentationUrl" : "https://github.com/timblechmann/qt-creator-copilot-rs",
+    ${IDE_PLUGIN_DEPENDENCIES}
+}

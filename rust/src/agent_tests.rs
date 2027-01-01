@@ -287,6 +287,19 @@ fn cache_key(h: &Harness, prefix: &str) -> CacheKey {
 }
 
 #[tokio::test]
+async fn suggestions_of_earlier_versions_are_forgotten() {
+    let mut h = Harness::new().await;
+    h.suggest("a.cpp", "int ", "main()").await;
+    h.change("a.cpp", 2, "int m").await;
+    let id = h.complete_at("a.cpp", 2, 0, 5).await;
+    h.response(id).await;
+    assert_eq!(h.state.sources.lock().unwrap().len(), 1);
+    let uri = h.uri("a.cpp");
+    h.send("documentClose", json!({"uri": uri})).await;
+    assert!(h.state.sources.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn prefetches_what_follows_a_shown_suggestion() {
     let mut h = Harness::new().await;
     let (_, response) = h.suggest("a.cpp", "int ", "x = 1;").await;

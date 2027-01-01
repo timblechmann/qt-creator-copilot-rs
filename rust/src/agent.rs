@@ -578,6 +578,9 @@ impl AppState {
         announced: &HashMap<String, String>,
     ) -> Vec<CompletionItem> {
         let mut sources = self.sources.lock().unwrap();
+        // Suggestions for an earlier version cannot get displayed anymore, and
+        // each version kept is a copy of the whole document.
+        sources.retain(|s| s.job.uri != job.uri || Arc::ptr_eq(&s.job.text, &job.text));
         texts
             .into_iter()
             .map(|text| {
@@ -816,6 +819,7 @@ async fn dispatch(state: &Arc<AppState>, req: Request) {
         "documentClose" => {
             let p: DocumentCloseParams = params!();
             state.documents.lock().await.close(&p.uri);
+            state.sources.lock().unwrap().retain(|s| s.job.uri != p.uri);
             state.tokens.lock().unwrap().remove(&p.uri);
             state.next_edits.close(&p.uri);
         }

@@ -17,10 +17,12 @@ const STOP_WORDS: &[&str] = &[
     "static", "struct", "the", "this", "to", "true", "use", "var", "void", "while",
 ];
 
-fn tokens(line: &str) -> impl Iterator<Item = u64> + '_ {
+/// Hashes of the words of a line. 32 bits are enough to tell them apart, and
+/// they are what takes up most of the token cache.
+fn tokens(line: &str) -> impl Iterator<Item = u32> + '_ {
     line.split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|word| word.len() > 1 && !STOP_WORDS.contains(word))
-        .map(|word| FxBuildHasher.hash_one(word))
+        .map(|word| (FxBuildHasher.hash_one(word) >> 32) as u32)
 }
 
 /// Languages whose files are worth comparing with each other.
@@ -35,7 +37,7 @@ pub fn language_family(language: &str) -> &str {
 /// The tokens of the lines of a text, in one allocation for all lines.
 #[derive(Default)]
 struct Lines {
-    tokens: Vec<u64>,
+    tokens: Vec<u32>,
     /// Where the tokens of each line end.
     ends: Vec<u32>,
 }
@@ -56,7 +58,7 @@ impl Lines {
         self.ends.len()
     }
 
-    fn line(&self, index: usize) -> &[u64] {
+    fn line(&self, index: usize) -> &[u32] {
         let start = index.checked_sub(1).map_or(0, |i| self.ends[i]);
         &self.tokens[start as usize..self.ends[index] as usize]
     }
@@ -100,8 +102,8 @@ pub struct Snippet {
 }
 
 /// The window of lines with the highest Jaccard similarity to `reference`.
-fn best_window(reference: &FxHashSet<u64>, lines: &Lines) -> Option<(usize, usize, f64)> {
-    let mut counts: FxHashMap<u64, usize> = FxHashMap::default();
+fn best_window(reference: &FxHashSet<u32>, lines: &Lines) -> Option<(usize, usize, f64)> {
+    let mut counts: FxHashMap<u32, usize> = FxHashMap::default();
     let mut shared = 0;
     let mut best: Option<(usize, usize, f64)> = None;
     for end in 0..lines.len() {
@@ -178,7 +180,7 @@ pub fn relevant_part(prefix: &str, text: &str, max_bytes: usize) -> String {
         .take(MAX_LINES)
         .collect();
     let lines = &all[license_lines(&all)..];
-    let reference: FxHashSet<u64> = prefix.lines().rev().take(WINDOW).flat_map(tokens).collect();
+    let reference: FxHashSet<u32> = prefix.lines().rev().take(WINDOW).flat_map(tokens).collect();
     let hashed = Lines::new(lines.iter().copied());
     let (mut start, mut end) =
         best_window(&reference, &hashed).map_or((0, 0), |(start, end, _)| (start, end));
@@ -231,7 +233,7 @@ pub fn similar_snippets(
     candidates: &[Candidate],
     count: usize,
 ) -> Vec<Snippet> {
-    let reference: FxHashSet<u64> = prefix.lines().rev().take(WINDOW).flat_map(tokens).collect();
+    let reference: FxHashSet<u32> = prefix.lines().rev().take(WINDOW).flat_map(tokens).collect();
     if reference.is_empty() {
         return Vec::new();
     }

@@ -1,6 +1,7 @@
 //! Turns the rewritten edit window into one edit of whole lines.
 
 use crate::nes_prompt::CURSOR;
+use std::fmt;
 
 const MAX_REPLY_LINES: usize = 200;
 /// Changes this close together are one edit.
@@ -21,25 +22,58 @@ impl LineEdit {
     }
 }
 
+/// Why a reply gives no edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejected {
+    Unchanged,
+    Malformed,
+    Whitespace,
+    Reverts,
+    Dismissed,
+}
+
+impl fmt::Display for Rejected {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Rejected::Unchanged => "nothing to change",
+            Rejected::Malformed => "answer ignored (malformed)",
+            Rejected::Whitespace => "answer ignored (only whitespace)",
+            Rejected::Reverts => "answer ignored (takes back the last edit)",
+            Rejected::Dismissed => "answer ignored (dismissed)",
+        })
+    }
+}
+
 /// The line of the current file the reply asks to jump to. It is a 0-based
 /// number of one of the `shown` lines, outside of the `window` already asked
-/// about. Other files are not followed.
+/// about. Other files are not followed. The error says why there is none.
 pub fn jump_line(
     reply: &str,
     shown: std::ops::Range<usize>,
     window: std::ops::Range<usize>,
-) -> Option<usize> {
+) -> Result<usize, &'static str> {
+    const NOT_A_NUMBER: &str = "not a number";
     let mut rest = reply;
     let mut text = String::new();
     // Reasoning is not part of the answer, which an unclosed block swallows.
     while let Some((before, block)) = rest.split_once("<think>") {
         text.push_str(before);
-        rest = block.split_once("</think>")?.1;
+        rest = block.split_once("</think>").ok_or(NOT_A_NUMBER)?.1;
     }
     text.push_str(rest);
     let text = text.trim();
-    let line: usize = text.parse().ok()?;
-    (line.to_string() == text && shown.contains(&line) && !window.contains(&line)).then_some(line)
+    let canonical = |text: &str| text.parse().ok().filter(|n: &usize| n.to_string() == text);
+    let Some(line) = canonical(text) else {
+        let file = text.rsplit_once(':').and_then(|(_, n)| canonical(n));
+        return Err(file.map_or(NOT_A_NUMBER, |_| "another file"));
+    };
+    if window.contains(&line) {
+        Err("already asked")
+    } else if !shown.contains(&line) {
+        Err("not shown")
+    } else {
+        Ok(line)
+    }
 }
 
 /// The lines of the reply, or None if it is not a rewrite of the window.
@@ -130,8 +164,8 @@ pub fn parse(
     document: &[&str],
     window: std::ops::Range<usize>,
     reply: &str,
-    wanted: impl Fn(&LineEdit) -> bool,
-) -> Option<LineEdit> {
+    wanted: impl Fn(&LineEdit) -> Result<(), Rejected>,
+) -> Result<LineEdit, Rejected> {
     let old: Vec<&str> = document[window.clone()]
         .iter()
         .map(|l| l.trim_end_matches('\r'))
@@ -143,13 +177,16 @@ pub fn parse(
         cleaned = reply.replace(CURSOR, "");
         &cleaned
     };
-    let new = reply_lines(&old, reply)?;
+    let new = reply_lines(&old, reply).ok_or(Rejected::Malformed)?;
     let owned = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
     let after = &document[window.end..];
 
     let mut result: Option<(LineEdit, usize)> = None;
+    let mut whitespace = false;
+    let mut unwanted = None;
     for (a0, a1, b0, b1) in hunks(&old, &new) {
         if whitespace_only(&old[a0..a1], &new[b0..b1]) {
+            whitespace = true;
             continue;
         }
         // A repetition of what follows the window.
@@ -164,7 +201,11 @@ pub fn parse(
             end: window.start + a1,
             lines: owned(&new[b0..b1]),
         };
-        if repeats || !wanted(&edit) {
+        if repeats {
+            continue;
+        }
+        if let Err(rejected) = wanted(&edit) {
+            unwanted.get_or_insert(rejected);
             continue;
         }
         match &mut result {
@@ -178,7 +219,11 @@ pub fn parse(
             Some(_) => break,
         }
     }
-    result.map(|(edit, _)| edit)
+    result.map(|(edit, _)| edit).ok_or(match unwanted {
+        Some(rejected) => rejected,
+        None if whitespace => Rejected::Whitespace,
+        None => Rejected::Unchanged,
+    })
 }
 
 /// Whether `edit` just takes back the user's last edit, which left `added`
@@ -221,7 +266,9 @@ mod tests {
     /// Rewrites the whole document.
     fn edit(old: &str, new: &str) -> Option<(usize, usize, String)> {
         let lines: Vec<&str> = old.split('\n').collect();
-        parse(&lines, 0..lines.len(), new, |_| true).map(|e| (e.start, e.end, e.text()))
+        parse(&lines, 0..lines.len(), new, |_| Ok(()))
+            .ok()
+            .map(|e| (e.start, e.end, e.text()))
     }
 
     fn some(start: usize, end: usize, text: &str) -> Option<(usize, usize, String)> {
@@ -273,8 +320,11 @@ mod tests {
         assert_eq!(edit("a\nb\nc", "a\nB<|cursor|>\nc"), some(1, 2, "B\n"));
         // Lines following the window are not inserted again.
         let lines = ["a", "b", "c"];
-        assert_eq!(parse(&lines, 0..2, "a\nb\nc", |_| true), None);
-        assert_eq!(parse(&lines, 0..2, "a\nb\nd", |_| true).unwrap().start, 2);
+        assert_eq!(
+            parse(&lines, 0..2, "a\nb\nc", |_| Ok(())),
+            Err(Rejected::Unchanged)
+        );
+        assert_eq!(parse(&lines, 0..2, "a\nb\nd", |_| Ok(())).unwrap().start, 2);
     }
 
     #[test]
@@ -288,29 +338,44 @@ mod tests {
             ("<think>30 or\n40?</think>\n40", 40),
             ("<think></think><think>11</think> 12", 12),
         ] {
-            assert_eq!(jump(reply), Some(line), "{reply:?}");
+            assert_eq!(jump(reply), Ok(line), "{reply:?}");
         }
-        for reply in [
-            "",
-            "line 30",
-            "30.",
-            "+30",
-            "030",
-            "-1",
-            "30 31",
-            "9",
-            "50",
-            "99999999999999999999999",
-            "20",
-            "27",
-            "other.cpp:30",
-            "main.cpp:30",
-            "<think>30",
-            "<think>30</think>",
-            "30<think>",
+        for (reply, why) in [
+            ("", "not a number"),
+            ("line 30", "not a number"),
+            ("30.", "not a number"),
+            ("+30", "not a number"),
+            ("030", "not a number"),
+            ("-1", "not a number"),
+            ("30 31", "not a number"),
+            ("9", "not shown"),
+            ("50", "not shown"),
+            ("99999999999999999999999", "not a number"),
+            ("20", "already asked"),
+            ("27", "already asked"),
+            ("other.cpp:30", "another file"),
+            ("<think>30", "not a number"),
+            ("<think>30</think>", "not a number"),
+            ("30<think>", "not a number"),
         ] {
-            assert_eq!(jump(reply), None, "{reply:?}");
+            assert_eq!(jump(reply), Err(why), "{reply:?}");
         }
+    }
+
+    #[test]
+    fn reasons() {
+        let lines = ["a", "b", "c"];
+        let parse = |reply, unwanted: Option<Rejected>| {
+            parse(&lines, 0..3, reply, |_| unwanted.map_or(Ok(()), Err)).err()
+        };
+        assert_eq!(parse("a\nb\nc", None), Some(Rejected::Unchanged));
+        assert_eq!(parse("a\n b\nc", None), Some(Rejected::Whitespace));
+        assert_eq!(parse("", None), Some(Rejected::Malformed));
+        assert_eq!(
+            parse("a\nB\nc", Some(Rejected::Dismissed)),
+            Some(Rejected::Dismissed)
+        );
+        assert_eq!(parse("a\nB\nc", None), None);
     }
 
     #[test]

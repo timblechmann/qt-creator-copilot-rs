@@ -42,6 +42,10 @@ struct Capabilities {
 pub trait Listed: Clone + Send + Sync + 'static {
     const WHAT: &'static str;
     fn id(&self) -> &str;
+    /// How the log lists it.
+    fn describe(&self) -> String {
+        self.id().to_string()
+    }
     fn fetch(
         client: &reqwest::Client,
         cfg: &HttpConfig,
@@ -120,12 +124,12 @@ impl<M: Listed> ModelCatalog<M> {
         tokio::spawn(async move {
             let models = match M::fetch(&client, &cfg, &session).await {
                 Ok(models) => {
-                    let ids: Vec<&str> = models.iter().map(M::id).collect();
+                    let ids: Vec<String> = models.iter().map(M::describe).collect();
                     log("debug", &format!("{}: {}", M::WHAT, ids.join(", ")));
                     models
                 }
                 Err(e) => {
-                    log("debug", &format!("failed to fetch models: {}", e));
+                    log("debug", &format!("failed to fetch {}: {}", M::WHAT, e));
                     Vec::new()
                 }
             };

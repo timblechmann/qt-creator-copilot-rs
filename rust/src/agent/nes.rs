@@ -7,9 +7,9 @@ use crate::documents;
 use crate::edits::Edit;
 use crate::exclusion::{FileRef, Verdict};
 use crate::http::{editor_plugin_header, editor_version_header, HttpConfig};
-use crate::models::{Listed, ModelCatalog};
+use crate::models::{self, Listed, ModelCatalog};
 use crate::nes_prompt::{self as prompt, RecentFile};
-use crate::nes_response::{self as response, LineEdit};
+use crate::nes_response::{self as response, LineEdit, Rejected};
 use crate::protocol::{GetNextEditParams, NextEdit};
 use crate::token::SessionToken;
 use rustc_hash::FxHasher;
@@ -31,8 +31,20 @@ const JUMP_MAX_TOKENS: u32 = 40;
 #[derive(Debug, Clone)]
 pub struct Model {
     name: String,
+    service: String,
+    strategy: String,
+}
+
+impl Model {
+    /// Makes edits, and its prompt format can be produced.
+    fn edits(&self) -> bool {
+        self.service == "NESChat" && self.strategy == prompt::STRATEGY
+    }
+
     /// Predicts where to edit, rather than what.
-    jump: bool,
+    fn jumps(&self) -> bool {
+        self.service == "CursorJumpChat"
+    }
 }
 
 impl Listed for Model {
@@ -42,8 +54,15 @@ impl Listed for Model {
         &self.name
     }
 
-    /// Only those predicting the place of edits and those making them whose
-    /// prompt format can be produced.
+    fn describe(&self) -> String {
+        let strategy = if self.strategy.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", self.strategy)
+        };
+        format!("{} ({}{strategy})", self.name, self.service)
+    }
+
     async fn fetch(
         client: &reqwest::Client,
         cfg: &HttpConfig,
@@ -82,13 +101,10 @@ impl Listed for Model {
         Ok(body
             .models
             .into_iter()
-            .filter_map(|m| {
-                let jump = match m.service_type.as_str() {
-                    "NESChat" if m.capabilities.prompt_strategy == prompt::STRATEGY => false,
-                    "CursorJumpChat" => true,
-                    _ => return None,
-                };
-                Some(Model { name: m.name, jump })
+            .map(|m| Model {
+                name: m.name,
+                service: m.service_type,
+                strategy: m.capabilities.prompt_strategy,
             })
             .collect())
     }
@@ -230,7 +246,7 @@ struct Answer {
     id: String,
     /// The lines the edit replaces.
     old: Vec<String>,
-    edit: Option<LineEdit>,
+    edit: Result<LineEdit, Rejected>,
 }
 
 struct Dismissed {
@@ -251,11 +267,8 @@ struct Memory {
 pub struct NextEdits {
     models: ModelCatalog<Model>,
     memory: Mutex<Memory>,
-    no_model_logged: AtomicBool,
-    no_jump_model_logged: AtomicBool,
     /// The service does not know how to predict the next edit's place.
     jump_unsupported: AtomicBool,
-    quota_logged: AtomicBool,
 }
 
 impl NextEdits {
@@ -277,7 +290,7 @@ impl NextEdits {
         let Some(answer) = memory.answers.iter_mut().find(|a| a.id == id) else {
             return;
         };
-        let Some(edit) = answer.edit.take() else {
+        let Ok(edit) = std::mem::replace(&mut answer.edit, Err(Rejected::Dismissed)) else {
             return;
         };
         let dismissed = Dismissed {
@@ -303,10 +316,57 @@ impl NextEdits {
         let mut memory = self.memory.lock().unwrap();
         memory.answers.clear();
         memory.dismissed.clear();
-        self.no_model_logged.store(false, Ordering::Relaxed);
-        self.no_jump_model_logged.store(false, Ordering::Relaxed);
         self.jump_unsupported.store(false, Ordering::Relaxed);
-        self.quota_logged.store(false, Ordering::Relaxed);
+    }
+
+    /// The answer to an earlier request for the same text and window.
+    fn cached(
+        &self,
+        key: &Key,
+        document: &[&str],
+        last: Option<&Edit>,
+    ) -> Option<(String, Result<LineEdit, Rejected>)> {
+        let mut memory = self.memory.lock().unwrap();
+        let index = memory.answers.iter().position(|a| a.key == *key)?;
+        // What is still asked about stays.
+        let answer = memory.answers.remove(index)?;
+        let id = answer.id.clone();
+        let edit = answer.edit.clone().and_then(|edit| {
+            if last
+                .and_then(Edit::lines)
+                .is_some_and(|last| response::reverts(document, last, &edit))
+            {
+                Err(Rejected::Reverts)
+            } else {
+                Ok(edit)
+            }
+        });
+        memory.answers.push_back(answer);
+        Some((id, edit))
+    }
+
+    fn keep(&self, key: Key, document: &[&str], edit: &Result<LineEdit, Rejected>) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let old = edit.as_ref().map_or_else(
+            |_| Vec::new(),
+            |e| {
+                document[e.start..e.end]
+                    .iter()
+                    .map(|l| l.to_string())
+                    .collect()
+            },
+        );
+        let mut memory = self.memory.lock().unwrap();
+        if memory.answers.len() >= ANSWERS {
+            memory.answers.pop_front();
+        }
+        memory.answers.push_back(Answer {
+            key,
+            id: id.clone(),
+            old,
+            edit: edit.clone(),
+        });
+        id
     }
 
     fn is_dismissed(&self, uri: &str, document: &[&str], edit: &LineEdit) -> bool {
@@ -320,10 +380,49 @@ impl NextEdits {
 }
 
 enum Rewrite {
-    Done(Option<LineEdit>),
+    Done(Result<LineEdit, Rejected>),
     /// The surroundings of the cursor do not fit into a request.
     TooLarge,
     Truncated,
+}
+
+/// The one line of the log telling what became of a request. It is written when
+/// dropped, which is also what happens to a cancelled request.
+struct Trace {
+    log: models::Log,
+    line: String,
+    steps: Vec<String>,
+    finished: bool,
+}
+
+impl Trace {
+    fn add(&mut self, step: impl Into<String>) {
+        self.steps.push(step.into());
+    }
+
+    fn outcome(&mut self, edit: &Result<LineEdit, Rejected>) {
+        self.add(describe(edit));
+    }
+}
+
+impl Drop for Trace {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.add("cancelled");
+        }
+        (self.log)(
+            "debug",
+            &format!("{}: {}", self.line, self.steps.join("; ")),
+        );
+    }
+}
+
+fn describe(edit: &Result<LineEdit, Rejected>) -> String {
+    match edit {
+        Ok(e) if e.start == e.end => format!("insertion before line {}", e.start + 1),
+        Ok(e) => format!("edit of lines {}-{}", e.start + 1, e.end),
+        Err(rejected) => rejected.to_string(),
+    }
 }
 
 /// Another open document with recent edits.
@@ -334,12 +433,6 @@ struct Other {
 }
 
 impl AppState {
-    fn debug_once(&self, logged: &AtomicBool, message: &str) {
-        if !logged.swap(true, Ordering::Relaxed) {
-            self.log("debug", message);
-        }
-    }
-
     /// The recent edits and the other files they were made to, as far as these
     /// may be sent.
     async fn edit_context(&self, session: &SessionToken, uri: &str) -> (Vec<Edit>, Vec<Other>) {
@@ -390,7 +483,7 @@ impl AppState {
         link: &Link,
         model: &str,
         input: &prompt::Input<'_>,
-        wanted: impl Fn(&LineEdit) -> bool,
+        wanted: impl Fn(&LineEdit) -> Result<(), Rejected>,
     ) -> Result<Rewrite, Failure> {
         let Some(user_prompt) = prompt::user_prompt(input) else {
             return Ok(Rewrite::TooLarge);
@@ -404,91 +497,151 @@ impl AppState {
         })
     }
 
-    /// Asks where the next edit is going to be and what it is. None if there
-    /// is no answer.
+    /// Asks where the next edit is going to be and what it is, which replaces
+    /// `edit`. False if there is no answer to keep.
+    #[allow(clippy::too_many_arguments)]
     async fn jump(
         &self,
         link: &Link,
         jump_model: &str,
         model: &str,
         input: &mut prompt::Input<'_>,
-        wanted: impl Fn(&LineEdit) -> bool,
-    ) -> Option<Option<LineEdit>> {
+        wanted: impl Fn(&LineEdit) -> Result<(), Rejected>,
+        edit: &mut Result<LineEdit, Rejected>,
+        trace: &mut Trace,
+    ) -> bool {
         let Some((user_prompt, shown)) = prompt::jump_prompt(input) else {
-            return Some(None);
+            trace.add("no prediction: surroundings too large");
+            return true;
         };
         let reply = match link.reply(&jump_payload(jump_model, &user_prompt)).await {
-            Ok(reply) => reply?,
+            Ok(Some(reply)) => reply,
+            Ok(None) => {
+                trace.add("prediction ignored (truncated)");
+                return false;
+            }
             Err(e) => {
-                self.log("debug", &format!("next edit position: {}", e.message));
+                trace.add(format!("prediction failed: {}", e.message));
                 if !e.not_found {
-                    return None;
+                    return false;
                 }
                 self.next_edits
                     .jump_unsupported
                     .store(true, Ordering::Relaxed);
-                return Some(None);
+                return true;
             }
         };
         let window = prompt::edit_window(input.lines.len(), input.cursor_line);
-        let Some(line) = response::jump_line(&reply, shown, window) else {
-            return Some(None);
+        let line = match response::jump_line(&reply, shown, window) {
+            Ok(line) => line,
+            Err(why) => {
+                trace.add(format!("prediction ignored ({why})"));
+                return true;
+            }
         };
+        trace.add(format!("predicted line {}", line + 1));
         let text = input.lines[line];
         input.cursor_line = line;
         input.cursor = text.len() - text.trim_start().len();
         match self.rewrite(link, model, input, wanted).await {
-            Ok(Rewrite::Done(edit)) => Some(edit),
-            Ok(Rewrite::TooLarge) => Some(None),
-            Ok(Rewrite::Truncated) => None,
+            Ok(Rewrite::Done(found)) => {
+                trace.outcome(&found);
+                *edit = found;
+                true
+            }
+            Ok(Rewrite::TooLarge) => {
+                trace.add("surroundings too large");
+                true
+            }
+            Ok(Rewrite::Truncated) => {
+                trace.add("answer ignored (truncated)");
+                false
+            }
             Err(e) => {
-                self.log("debug", &e.message);
-                None
+                trace.add(e.message);
+                false
             }
         }
     }
 
     pub(super) async fn next_edit(&self, p: GetNextEditParams) -> Result<Option<NextEdit>, String> {
+        let mut trace = Trace {
+            log: self.logger(),
+            line: format!(
+                "next edit for {} at line {}",
+                file_name(&p.uri),
+                p.position.line + 1
+            ),
+            steps: Vec::new(),
+            finished: false,
+        };
+        let result = self.find_next_edit(p, &mut trace).await;
+        if let Err(e) = &result {
+            trace.add(format!("failed: {e}"));
+        }
+        trace.finished = true;
+        result
+    }
+
+    async fn find_next_edit(
+        &self,
+        p: GetNextEditParams,
+        trace: &mut Trace,
+    ) -> Result<Option<NextEdit>, String> {
         let (text, path) = {
             let documents = self.documents.lock().await;
             match documents.get(&p.uri) {
                 Some(doc) if doc.version == p.version => {
                     (doc.text.clone(), display_path(&doc.relative_path, &p.uri))
                 }
-                _ => return Ok(None),
+                Some(_) => {
+                    trace.add("stale document version");
+                    return Ok(None);
+                }
+                None => {
+                    trace.add("document not open");
+                    return Ok(None);
+                }
             }
         };
         let Some(offset) =
             documents::utf16_pos_to_byte_offset(&text, p.position.line, p.position.character)
         else {
+            trace.add("position outside of the document");
             return Ok(None);
         };
         let session = self.ensure_session().await?;
         let state = &self.next_edits;
         // A quota is better spent on what the user sees being requested.
         if session.limited_quota {
-            self.debug_once(
-                &state.quota_logged,
-                "no next edit suggestions on a plan with a limited quota",
-            );
+            trace.add("no next edit suggestions on a plan with a limited quota");
             return Ok(None);
         }
-        if !self.may_send(&session, &p.uri, &path, &text).await {
-            return Ok(None);
+        match self.may_send(&session, &p.uri, &path, &text).await {
+            Verdict::Allowed => {}
+            Verdict::Excluded => {
+                trace.add("excluded");
+                return Ok(None);
+            }
+            Verdict::Unknown => {
+                trace.add("content exclusion rules unknown");
+                return Ok(None);
+            }
         }
         let (client, cfg) = self.connection().await;
         let models = state
             .models
             .list(&client, &cfg, &session, &self.logger())
             .await;
-        let Some(model) = models.iter().find(|m| !m.jump) else {
-            self.debug_once(
-                &state.no_model_logged,
-                &format!(
+        let Some(model) = models.iter().find(|m| m.edits()) else {
+            trace.add(if models.is_empty() {
+                "no next edit suggestions: no models listed".to_string()
+            } else {
+                format!(
                     "no next edit suggestions: no model for {} offered",
                     prompt::STRATEGY
-                ),
-            );
+                )
+            });
             return Ok(None);
         };
 
@@ -504,23 +657,14 @@ impl AppState {
             window: window.clone(),
         };
 
-        let cached = state
-            .memory
-            .lock()
-            .unwrap()
-            .answers
-            .iter()
-            .find(|a| a.key == key)
-            .map(|a| (a.id.clone(), a.edit.clone()));
-        if let Some((id, edit)) = cached {
+        let last_edit = {
             let documents = self.documents.lock().await;
-            let last = documents.edits.newest().find(|e| e.uri == p.uri);
-            let edit = edit.filter(|edit| {
-                !last
-                    .and_then(Edit::lines)
-                    .is_some_and(|last| response::reverts(&lines, last, edit))
-            });
-            return Ok(edit.map(|edit| next_edit(id, &edit)));
+            let last = documents.edits.newest().find(|e| e.uri == p.uri).cloned();
+            last
+        };
+        if let Some((id, edit)) = state.cached(&key, &lines, last_edit.as_ref()) {
+            trace.add(format!("from cache: {}", describe(&edit)));
+            return Ok(edit.ok().map(|edit| next_edit(id, &edit)));
         }
 
         let (edits, others) = self.edit_context(&session, &p.uri).await;
@@ -557,62 +701,59 @@ impl AppState {
         };
         let last = edits.iter().find(|e| e.uri == p.uri).and_then(Edit::lines);
         let wanted = |edit: &LineEdit| {
-            !last.is_some_and(|last| response::reverts(&lines, last, edit))
-                && !state.is_dismissed(&p.uri, &lines, edit)
+            if last.is_some_and(|last| response::reverts(&lines, last, edit)) {
+                Err(Rejected::Reverts)
+            } else if state.is_dismissed(&p.uri, &lines, edit) {
+                Err(Rejected::Dismissed)
+            } else {
+                Ok(())
+            }
         };
         let link = Link {
             client,
             cfg,
             session,
         };
+
         let edit = self.rewrite(&link, model.id(), &input, wanted).await;
         let mut edit = match edit.map_err(|e| e.message)? {
             Rewrite::Done(edit) => edit,
-            Rewrite::TooLarge => return Ok(None),
+            Rewrite::TooLarge => {
+                trace.add("surroundings too large");
+                return Ok(None);
+            }
             Rewrite::Truncated => {
-                self.log(
-                    "debug",
-                    &format!("truncated next edit for {}", file_name(&p.uri)),
-                );
+                trace.add("answer ignored (truncated)");
                 return Ok(None);
             }
         };
-        if edit.is_none() {
-            let jump_model = models.iter().find(|m| m.jump);
-            if jump_model.is_none() {
-                self.debug_once(
-                    &state.no_jump_model_logged,
-                    "no next edits away from the cursor: no model predicting their place offered",
-                );
-            }
-            if let Some(jump_model) =
-                jump_model.filter(|_| !state.jump_unsupported.load(Ordering::Relaxed))
-            {
-                // Neither a failure nor a truncated reply is an answer to keep.
-                match self
-                    .jump(&link, jump_model.id(), model.id(), &mut input, wanted)
-                    .await
-                {
-                    Some(found) => edit = found,
-                    None => return Ok(None),
+        trace.outcome(&edit);
+        if edit.is_err() {
+            match models.iter().find(|m| m.jumps()) {
+                None => trace.add("no model predicting the next place offered"),
+                Some(_) if state.jump_unsupported.load(Ordering::Relaxed) => {
+                    trace.add("the service cannot predict the next place")
+                }
+                Some(jump_model) => {
+                    // Neither a failure nor a truncated reply is an answer to keep.
+                    let answered = self.jump(
+                        &link,
+                        jump_model.id(),
+                        model.id(),
+                        &mut input,
+                        wanted,
+                        &mut edit,
+                        trace,
+                    );
+                    if !answered.await {
+                        return Ok(None);
+                    }
                 }
             }
         }
 
-        let id = uuid::Uuid::new_v4().to_string();
-        let result = edit.as_ref().map(|edit| next_edit(id.clone(), edit));
-        let old = edit.as_ref().map_or_else(Vec::new, |e| {
-            lines[e.start..e.end]
-                .iter()
-                .map(|l| l.to_string())
-                .collect()
-        });
-        let mut memory = state.memory.lock().unwrap();
-        if memory.answers.len() >= ANSWERS {
-            memory.answers.pop_front();
-        }
-        memory.answers.push_back(Answer { key, id, old, edit });
-        Ok(result)
+        let id = state.keep(key, &lines, &edit);
+        Ok(edit.ok().map(|edit| next_edit(id, &edit)))
     }
 }
 

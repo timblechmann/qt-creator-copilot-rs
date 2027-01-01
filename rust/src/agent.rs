@@ -286,19 +286,20 @@ impl AppState {
         uri: &str,
         path: &str,
         text: &Arc<str>,
-    ) -> bool {
+    ) -> Verdict {
         let file = FileRef {
             uri: uri.to_string(),
             content: text.clone(),
         };
-        match self.verdicts(session, &[file]).await.first() {
+        let verdict = self.verdicts(session, &[file]).await.first().copied();
+        match verdict {
             Some(Verdict::Allowed) => {
                 self.exclusion_warned.store(false, Ordering::Relaxed);
-                true
+                Verdict::Allowed
             }
             Some(Verdict::Excluded) => {
                 self.log("debug", &format!("{path} is excluded by content exclusion"));
-                false
+                Verdict::Excluded
             }
             _ => {
                 if !self.exclusion_warned.swap(true, Ordering::Relaxed) {
@@ -311,7 +312,7 @@ impl AppState {
                         ),
                     );
                 }
-                false
+                Verdict::Unknown
             }
         }
     }
@@ -611,9 +612,10 @@ impl AppState {
         };
         let job = Arc::new(job);
         let session = self.ensure_session().await?;
-        if !self
+        if self
             .may_send(&session, &job.uri, &job.path, &job.text)
             .await
+            != Verdict::Allowed
         {
             return Ok(Vec::new());
         }
@@ -706,6 +708,7 @@ impl AppState {
                 if state
                     .may_send(&session, &job.uri, &job.path, &job.text)
                     .await
+                    == Verdict::Allowed
                 {
                     if let Err(e) = state.fetch(&session, &job, &model, |_| {}).await {
                         state.log("debug", &format!("prefetch failed: {}", e));

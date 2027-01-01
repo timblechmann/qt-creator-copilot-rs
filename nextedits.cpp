@@ -28,11 +28,20 @@ constexpr int nextEditDelayMs = 250;
 constexpr int recentEditMs = 60000;
 constexpr int nearbyLines = 10;
 constexpr int maxRecentEdits = 8;
+constexpr char waitingForCompletion[] = "waiting for a completion";
 
 static bool canEdit(TextEditorWidget *editor)
 {
     const MultiTextCursor cursor = editor->multiTextCursor();
     return !editor->isReadOnly() && !cursor.hasMultipleCursors() && !cursor.hasSelection();
+}
+
+static void logFate(const NextEdit &edit, const QString &fate)
+{
+    const QString place = edit.endLine > edit.startLine
+                              ? QString("of lines %1-%2").arg(edit.startLine + 1).arg(edit.endLine)
+                              : QString("before line %1").arg(edit.startLine + 1);
+    qCDebug(nextEditLog).noquote() << "Next edit" << place << fate;
 }
 
 NextEdits::NextEdits(CopilotClient *client)
@@ -49,7 +58,7 @@ void NextEdits::watch(TextEditorWidget *editor)
     state.timer->setSingleShot(true);
     connect(state.timer, &QTimer::timeout, this, [this, editor] { request(editor); });
     connect(editor, &QObject::destroyed, this, [this, editor] {
-        drop(editor);
+        drop(editor, "the editor is closed");
         delete m_editors.take(editor).timer;
     });
     connect(editor, &TextEditorWidget::cursorPositionChanged, this, [this, editor] {
@@ -76,7 +85,7 @@ void NextEdits::documentEdited(TextDocument *document, int position, int charsAd
     const QList<TextEditorWidget *> editors = m_editors.keys();
     for (TextEditorWidget *editor : editors) {
         if (editor->textDocument() == document)
-            drop(editor);
+            drop(editor, "the document has changed");
     }
 
     if (!m_documents.contains(document)) {
@@ -113,7 +122,7 @@ void NextEdits::documentClosed(TextDocument *document)
     for (TextEditorWidget *editor : editors) {
         if (editor->textDocument() == document) {
             m_editors.value(editor).timer->stop();
-            drop(editor);
+            drop(editor, "the document is closed or reloaded");
         }
     }
     m_documents.remove(document);
@@ -173,7 +182,7 @@ void NextEdits::request(TextEditorWidget *editor)
     state.requestedRevision = revision;
     state.requestedLine = line;
 
-    qCDebug(nextEditLog) << "Requesting next edit for" << filePath << "at line" << line;
+    qCDebug(nextEditLog) << "Requesting next edit for" << filePath << "at line" << line + 1;
     const int requestId = m_client.m_nextRequestId;
     state.requestId = requestId;
     m_client.sendRequest(
@@ -183,26 +192,33 @@ void NextEdits::request(TextEditorWidget *editor)
          {"position", toJson(TextPos{line, cursor.positionInBlock()})}},
         [this, editor = QPointer<TextEditorWidget>(editor), requestId, revision](
             const Result<QJsonObject> &result, int) {
-            if (!editor || m_editors.value(editor).requestId != requestId)
+            const QJsonObject edit = result ? result->value("edit").toObject() : QJsonObject();
+            const NextEdit received{edit.value("id").toString(),
+                                    edit.value("startLine").toInt(),
+                                    edit.value("endLine").toInt(),
+                                    {}};
+            if (!editor || m_editors.value(editor).requestId != requestId) {
+                if (!edit.isEmpty())
+                    logFate(received, "discarded: no longer wanted");
                 return;
+            }
             Editor &state = m_editors[editor];
             state.requestId = 0;
             if (!result) {
                 qCDebug(nextEditLog) << result.error();
                 return;
             }
-            const QJsonObject edit = result->value("edit").toObject();
-            if (edit.isEmpty() || state.shown)
+            if (edit.isEmpty())
                 return;
+            if (state.shown) {
+                logFate(received, "discarded: another one is shown");
+                return;
+            }
             QStringList lines = edit.value("text").toString().split('\n');
             // Every line is terminated.
             lines.removeLast();
-            state.pending = Pending{{edit.value("id").toString(),
-                                     edit.value("startLine").toInt(),
-                                     edit.value("endLine").toInt(),
-                                     lines},
-                                    revision,
-                                    m_client.m_displayDeadlines.value(editor)};
+            state.pending = Pending{received, revision, m_client.m_displayDeadlines.value(editor)};
+            state.pending->edit.lines = lines;
             tryShow(editor);
         });
 }
@@ -214,21 +230,40 @@ void NextEdits::tryShow(TextEditorWidget *editor)
         return;
     const Pending pending = *it->pending;
     const NextEdit &edit = pending.edit;
-    if (editor->document()->revision() != pending.revision || edit.startLine < 0
-        || edit.startLine > edit.endLine || edit.endLine > editor->document()->blockCount()) {
+    const auto discard = [&it, &edit](const char *reason) {
+        logFate(edit, QString("discarded: ") + reason);
         it->pending.reset();
+    };
+    const auto holdBack = [&it, &edit](const char *reason) {
+        if (it->pending->heldBack == reason)
+            return;
+        it->pending->heldBack = reason;
+        logFate(edit, QString("held back: ") + reason);
+    };
+    if (editor->document()->revision() != pending.revision) {
+        discard("the document has changed");
         return;
     }
-    if (m_client.isCompletionPending(editor))
+    if (edit.startLine < 0 || edit.startLine > edit.endLine
+        || edit.endLine > editor->document()->blockCount()) {
+        discard("it is not within the document");
         return;
+    }
+    if (m_client.isCompletionPending(editor)) {
+        holdBack(waitingForCompletion);
+        return;
+    }
     discardConsumedSuggestion(editor);
     if (editor->suggestionVisible()) {
-        it->pending.reset();
+        discard("ghost text is visible");
         return;
     }
-    if (!canEdit(editor))
+    if (!canEdit(editor)) {
+        holdBack("the editor is read-only or has a selection or several cursors");
         return;
+    }
     if (!pending.showAt.hasExpired()) {
+        holdBack("the display delay has not passed");
         QTimer::singleShot(pending.showAt.remainingTime(), Qt::PreciseTimer, this,
                            [this, editor = QPointer<TextEditorWidget>(editor)] {
                                if (editor)
@@ -239,9 +274,15 @@ void NextEdits::tryShow(TextEditorWidget *editor)
 
     auto shown = new NextEditSuggestion(editor, edit, pending.revision, this);
     it->shown = shown;
-    connect(shown, &NextEditSuggestion::dismissed, this, [this, editor, id = edit.id] {
-        m_client.sendRequest("nextEditDismissed", {{"id", id}});
-        drop(editor);
+    logFate(edit, "shown");
+    connect(shown, &NextEditSuggestion::dismissed, this, [this, editor, edit] {
+        logFate(edit, "dismissed");
+        m_client.sendRequest("nextEditDismissed", {{"id", edit.id}});
+        forget(editor);
+    });
+    connect(shown, &NextEditSuggestion::applied, this, [this, editor, edit] {
+        logFate(edit, "applied");
+        forget(editor);
     });
 }
 
@@ -256,7 +297,18 @@ void NextEdits::removeShown(Editor &state)
     state.shown = nullptr;
 }
 
-void NextEdits::drop(TextEditorWidget *editor)
+// For what has been logged already.
+void NextEdits::forget(TextEditorWidget *editor)
+{
+    const auto it = m_editors.find(editor);
+    if (it == m_editors.end())
+        return;
+    it->pending.reset();
+    removeShown(*it);
+    drop(editor, nullptr);
+}
+
+void NextEdits::drop(TextEditorWidget *editor, const char *reason)
 {
     const auto it = m_editors.find(editor);
     if (it == m_editors.end())
@@ -264,6 +316,10 @@ void NextEdits::drop(TextEditorWidget *editor)
     if (it->requestId)
         m_client.sendCancel(it->requestId);
     it->requestId = 0;
+    if (it->shown)
+        logFate(it->shown->edit(), QString("removed: ") + reason);
+    else if (it->pending)
+        logFate(it->pending->edit, QString("discarded: ") + reason);
     it->pending.reset();
     removeShown(*it);
 }
@@ -271,8 +327,12 @@ void NextEdits::drop(TextEditorWidget *editor)
 void NextEdits::completionStarted(TextEditorWidget *editor)
 {
     const auto it = m_editors.find(editor);
-    if (it != m_editors.end())
-        removeShown(*it);
+    if (it == m_editors.end() || !it->shown)
+        return;
+    logFate(it->shown->edit(), QString("held back: ") + waitingForCompletion);
+    if (it->pending)
+        it->pending->heldBack = waitingForCompletion;
+    removeShown(*it);
 }
 
 void NextEdits::completionSettled(TextEditorWidget *editor)
@@ -289,7 +349,7 @@ void NextEdits::clear()
     const QList<TextEditorWidget *> editors = m_editors.keys();
     for (TextEditorWidget *editor : editors) {
         m_editors.value(editor).timer->stop();
-        drop(editor);
+        drop(editor, "Copilot is restarted or disabled");
     }
     m_documents.clear();
 }

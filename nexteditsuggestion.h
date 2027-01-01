@@ -42,6 +42,8 @@ public:
 
 signals:
     void dismissed();
+    // Emitted before the document is changed.
+    void applied();
 
 private:
     bool takesKey(const QKeyEvent *event) const;

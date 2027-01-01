@@ -41,6 +41,8 @@ private:
         NextEdit edit;
         int revision = 0;
         QDeadlineTimer showAt;
+        // Why it is not shown yet, as far as that has been logged.
+        const char *heldBack = nullptr;
     };
     struct Editor
     {
@@ -65,7 +67,8 @@ private:
     void request(TextEditor::TextEditorWidget *editor);
     void tryShow(TextEditor::TextEditorWidget *editor);
     // Removes the preview and forgets what was requested.
-    void drop(TextEditor::TextEditorWidget *editor);
+    void drop(TextEditor::TextEditorWidget *editor, const char *reason);
+    void forget(TextEditor::TextEditorWidget *editor);
     void removeShown(Editor &state);
 
     CopilotClient &m_client;

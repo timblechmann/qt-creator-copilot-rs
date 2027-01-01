@@ -112,6 +112,14 @@ the rules cannot be determined. Determining them needs `git` for files in a
 repository, and `ssh` for remotes which name an SSH host alias.
 Sign out any time from the settings page; this removes your stored sign-in.
 
+## Troubleshooting
+
+To see what becomes of next edit suggestions, and why there is none, enable the
+debug messages of the categories `qtc.copilotrs.client` (the service) and
+`qtc.copilotrs.nextedit` (the editor), either by starting Qt Creator with
+`QT_LOGGING_RULES="qtc.copilotrs.*.debug=true"` set, or in
+*Tools ⇒ Debug Qt Creator ⇒ Show Logs*.
+
 ## License
 
 The plugin is available under the [GPL-3.0 license with the Qt GPL

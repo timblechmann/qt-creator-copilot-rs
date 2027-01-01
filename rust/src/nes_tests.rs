@@ -246,13 +246,13 @@ async fn off_without_a_supported_model() {
     assert_eq!(edit_of(&h.response(id).await), None);
     let id = request(&mut h, "main.cpp", 2, 1, 0).await;
     assert_eq!(edit_of(&h.local_response(id).await), None);
-    let logged: Vec<_> = h
-        .logs
-        .iter()
-        .filter(|(_, m)| m.contains("no model"))
-        .collect();
-    assert_eq!(logged.len(), 1);
-    assert_eq!(logged[0].0, "debug");
+    // Later outcomes tell why there is nothing, too.
+    let why = "no next edit suggestions: no model for xtab275 offered";
+    assert_eq!(
+        outcomes(&h),
+        [1, 2].map(|line| format!("next edit for main.cpp at line {line}: {why}"))
+    );
+    assert!(h.logs.iter().all(|(level, _)| level == "debug"));
 }
 
 #[tokio::test]
@@ -313,6 +313,11 @@ async fn cached_and_dismissed_answers() {
     )
     .await;
     assert_eq!(edit_of(&h.response(id).await), None);
+    let line = outcomes(&h).pop().unwrap();
+    assert!(
+        line.contains("line 1: answer ignored (dismissed)"),
+        "{line}"
+    );
 }
 
 #[tokio::test]
@@ -600,13 +605,15 @@ async fn no_jump_without_a_model_for_it() {
     let id = request(&mut h, "main.cpp", 3, 0, 5).await;
     nothing_to_edit(&mut h).await;
     assert_eq!(edit_of(&h.local_response(id).await), None);
-    let logged: Vec<_> = h
-        .logs
-        .iter()
-        .filter(|(_, m)| m.contains("predicting their place"))
-        .collect();
-    assert_eq!(logged.len(), 1);
-    assert_eq!(logged[0].0, "debug");
+    let why = "nothing to change; no model predicting the next place offered";
+    assert_eq!(
+        outcomes(&h),
+        [
+            format!("next edit for main.cpp at line 1: {why}"),
+            "next edit for main.cpp at line 3: from cache: nothing to change".to_string(),
+            format!("next edit for main.cpp at line 1: {why}"),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -746,4 +753,143 @@ async fn a_jump_respects_content_exclusion() {
     // The excluded file itself gets nothing.
     let id = request(&mut h, "secret.cpp", 2, 0, 0).await;
     assert_eq!(edit_of(&h.local_response(id).await), None);
+}
+
+/// What the log says became of each request.
+fn outcomes(h: &Harness) -> Vec<String> {
+    h.logs
+        .iter()
+        .filter(|(_, m)| m.starts_with("next edit for "))
+        .map(|(level, m)| {
+            assert_eq!(level, "debug");
+            m.clone()
+        })
+        .collect()
+}
+
+/// What the log says after the place of the latest request.
+fn outcome(h: &Harness) -> String {
+    let line = outcomes(h).pop().expect("no outcome logged");
+    let (_, rest) = line.split_once(" at line ").unwrap();
+    rest.split_once(": ").unwrap().1.to_string()
+}
+
+#[tokio::test]
+async fn the_models_offered_are_logged() {
+    let mut h = ready().await;
+    renamed(&mut h).await;
+    let id = request(&mut h, "main.cpp", 2, 0, 5).await;
+    serve_models(&mut h).await;
+    nothing_to_edit(&mut h).await;
+    h.response(id).await;
+    let listed = "next edit models: not-nes (Other, xtab275), unknown (NESChat, patchBased02), \
+                  nes-1 (NESChat, xtab275)";
+    assert!(h.logs.iter().any(|(_, m)| m == listed), "{:?}", h.logs);
+}
+
+#[tokio::test]
+async fn every_outcome_is_logged() {
+    for (reply, reason, logged) in [
+        ("int x;\nint b;\nint c;\n", "stop", "nothing to change"),
+        (
+            "int x;\n  int  b;\nint c;\n",
+            "stop",
+            "answer ignored (only whitespace)",
+        ),
+        (
+            "int x;\nint y;\nint c;\n",
+            "length",
+            "answer ignored (truncated)",
+        ),
+        (
+            "<|code_to_edit|>\nint x;",
+            "stop",
+            "answer ignored (malformed)",
+        ),
+        (OLD, "stop", "answer ignored (takes back the last edit)"),
+        ("int x;\nint y;\nint c;\n", "stop", "edit of lines 2-2"),
+        (
+            "int x;\nint b;\nint n;\nint c;\n",
+            "stop",
+            "insertion before line 3",
+        ),
+    ] {
+        let mut h = ready().await;
+        renamed(&mut h).await;
+        let id = request(&mut h, "main.cpp", 2, 0, 5).await;
+        serve_models(&mut h).await;
+        stream(chat(&mut h).await, reply, Some(reason)).await;
+        h.response(id).await;
+        let expected = format!("next edit for main.cpp at line 1: {logged}");
+        let line = &outcomes(&h)[0];
+        assert!(line.starts_with(&expected), "{line}");
+    }
+
+    let mut h = ready().await;
+    renamed(&mut h).await;
+    let id = request(&mut h, "main.cpp", 1, 0, 5).await;
+    h.local_response(id).await;
+    assert_eq!(outcome(&h), "stale document version");
+    let id = request(&mut h, "unknown.cpp", 1, 0, 5).await;
+    h.local_response(id).await;
+    assert_eq!(outcome(&h), "document not open");
+    let id = request(&mut h, "main.cpp", 2, 40, 0).await;
+    h.local_response(id).await;
+    assert_eq!(outcome(&h), "position outside of the document");
+    let id = request(&mut h, "main.cpp", 2, 0, 5).await;
+    serve_models(&mut h).await;
+    let mut conn = chat(&mut h).await;
+    conn.start_stream().await;
+    h.send("cancel", json!({"id": id})).await;
+    h.response(id).await;
+    assert_eq!(outcome(&h), "cancelled");
+    let id = request(&mut h, "main.cpp", 2, 0, 5).await;
+    chat(&mut h).await.reply("500 Oops", "").await;
+    h.response(id).await;
+    assert_eq!(
+        outcome(&h),
+        "failed: next edit request failed with HTTP 500 Internal Server Error"
+    );
+}
+
+#[tokio::test]
+async fn unknown_rules_are_logged() {
+    let mut h = excluding().await;
+    renamed(&mut h).await;
+    let id = request(&mut h, "main.cpp", 2, 0, 5).await;
+    h.server.next().await.reply("500 Oops", "").await;
+    h.local_response(id).await;
+    assert_eq!(outcome(&h), "content exclusion rules unknown");
+}
+
+#[tokio::test]
+async fn why_a_prediction_is_ignored_is_logged() {
+    for (answer, reason, why) in [
+        ("100", "stop", "prediction ignored (not shown)"),
+        ("3", "stop", "prediction ignored (already asked)"),
+        ("other.cpp:60", "stop", "prediction ignored (another file)"),
+        ("there", "stop", "prediction ignored (not a number)"),
+        ("60", "length", "prediction ignored (truncated)"),
+    ] {
+        let mut h = ready().await;
+        let (id, conn) = asked_where(&mut h).await;
+        stream(conn, answer, Some(reason)).await;
+        h.local_response(id).await;
+        assert_eq!(outcome(&h), format!("nothing to change; {why}"));
+    }
+    let mut h = ready().await;
+    let (id, conn) = asked_where(&mut h).await;
+    conn.reply("404 Not Found", "").await;
+    h.local_response(id).await;
+    assert_eq!(
+        outcome(&h),
+        "nothing to change; prediction failed: next edit request failed with HTTP 404 Not Found"
+    );
+    let id = request(&mut h, "main.cpp", 1, 20, 0).await;
+    nothing_to_edit(&mut h).await;
+    h.local_response(id).await;
+    assert_eq!(
+        outcome(&h),
+        "nothing to change; the service cannot predict the next place"
+    );
 }

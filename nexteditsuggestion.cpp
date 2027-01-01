@@ -454,6 +454,7 @@ void NextEditSuggestion::apply()
     if (document->revision() != m_revision || end > document->blockCount())
         return;
     close();
+    emit applied();
 
     const QString text = m_edit.lines.join('\n');
     const auto endOf = [document](int line) {

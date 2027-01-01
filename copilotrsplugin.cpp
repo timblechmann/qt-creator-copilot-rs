@@ -17,7 +17,6 @@
 
 #include <projectexplorer/projectmanager.h>
 
-#include <texteditor/textdocumentlayout.h>
 #include <texteditor/texteditor.h>
 
 #include <QAction>
@@ -29,8 +28,6 @@ using namespace Core;
 using namespace ProjectExplorer;
 
 namespace CopilotRs::Internal {
-
-enum Direction { Previous, Next };
 
 static bool copilotEnabled()
 {
@@ -48,25 +45,6 @@ static FilePath copilotAgentPath(ExtensionSystem::IPlugin *plugin)
     return Core::ICore::libexecPath("qtc-copilotrs-agent").withExecutableSuffix();
 }
 
-static void cycleSuggestion(TextEditor::TextEditorWidget *editor, Direction direction)
-{
-    QTextBlock block = editor->textCursor().block();
-    if (auto suggestion = dynamic_cast<TextEditor::CyclicSuggestion *>(
-            TextEditor::TextBlockUserData::suggestion(block))) {
-        int index = suggestion->currentSuggestion();
-        if (direction == Previous)
-            --index;
-        else
-            ++index;
-        if (index < 0)
-            index = suggestion->suggestions().count() - 1;
-        else if (index >= suggestion->suggestions().count())
-            index = 0;
-        editor->insertSuggestion(std::make_unique<TextEditor::CyclicSuggestion>(
-            suggestion->suggestions(), editor->document(), index));
-    }
-}
-
 class CopilotRsPlugin final : public ExtensionSystem::IPlugin
 {
     Q_OBJECT
@@ -82,7 +60,7 @@ public:
         requestAction.addOnTriggered(this, [this] {
             if (auto editor = TextEditor::TextEditorWidget::currentTextEditorWidget()) {
                 if (m_client && m_client->reachable())
-                    m_client->requestCompletions(editor);
+                    m_client->requestCompletions(editor, CopilotClient::RequestKind::Explicit);
             }
         });
 
@@ -90,18 +68,16 @@ public:
         nextSuggestionAction.setText(Tr::tr("Show Next Copilot Suggestion"));
         nextSuggestionAction.setToolTip(Tr::tr(
             "Cycles through the received Copilot Suggestions showing the next available Suggestion."));
-        nextSuggestionAction.addOnTriggered(this, [] {
-            if (auto editor = TextEditor::TextEditorWidget::currentTextEditorWidget())
-                cycleSuggestion(editor, Next);
+        nextSuggestionAction.addOnTriggered(this, [this] {
+            cycleSuggestion(CopilotClient::Next);
         });
 
         ActionBuilder previousSuggestionAction(this, Constants::COPILOT_PREVIOUS_SUGGESTION);
         previousSuggestionAction.setText(Tr::tr("Show Previous Copilot Suggestion"));
         previousSuggestionAction.setToolTip(Tr::tr("Cycles through the received Copilot Suggestions "
                                                    "showing the previous available Suggestion."));
-        previousSuggestionAction.addOnTriggered(this, [] {
-            if (auto editor = TextEditor::TextEditorWidget::currentTextEditorWidget())
-                cycleSuggestion(editor, Previous);
+        previousSuggestionAction.addOnTriggered(this, [this] {
+            cycleSuggestion(CopilotClient::Previous);
         });
 
         ActionBuilder disableAction(this, Constants::COPILOT_DISABLE);
@@ -199,6 +175,13 @@ public:
     }
 
 private:
+    void cycleSuggestion(CopilotClient::Direction direction)
+    {
+        auto editor = TextEditor::TextEditorWidget::currentTextEditorWidget();
+        if (editor && m_client && m_client->reachable())
+            m_client->cycleSuggestion(editor, direction);
+    }
+
     QPointer<CopilotClient> m_client;
 };
 

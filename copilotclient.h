@@ -6,12 +6,15 @@
 #include "copilotrequests.h"
 
 #include <texteditor/texteditor.h>
+#include <texteditor/textsuggestion.h>
 
 #include <utils/filepath.h>
 #include <utils/result.h>
 
 #include <QHash>
 #include <QObject>
+#include <QPointer>
+#include <QSet>
 #include <QTimer>
 
 namespace Utils {
@@ -36,8 +39,13 @@ public:
     void openDocument(TextEditor::TextDocument *document);
     void closeDocument(TextEditor::TextDocument *document);
 
+    enum class RequestKind { Automatic, Explicit, NextAlternative, PreviousAlternative };
+    enum Direction { Previous, Next };
+
     void scheduleRequest(TextEditor::TextEditorWidget *editor);
-    void requestCompletions(TextEditor::TextEditorWidget *editor);
+    void requestCompletions(TextEditor::TextEditorWidget *editor, RequestKind kind);
+    // Fetches alternatives first if there is only one suggestion.
+    void cycleSuggestion(TextEditor::TextEditorWidget *editor, Direction direction);
     void cancelRunningRequest(TextEditor::TextEditorWidget *editor);
 
     using StatusHandler = std::function<void(const Utils::Result<Status> &)>;
@@ -46,21 +54,41 @@ public:
     void requestSignInInitiate(
         const std::function<void(const Utils::Result<SignInInitiateResult> &)> &callback);
     void requestSignInConfirm(const QString &userCode, const StatusHandler &callback);
+    // Model identifiers and their names.
+    using ModelsHandler = std::function<void(const QList<std::pair<QString, QString>> &)>;
+    void requestListModels(const ModelsHandler &callback);
 
 signals:
     void initialized();
     void finished();
 
 private:
-    using RawCallback = std::function<void(const Utils::Result<QJsonObject> &)>;
+    using RawCallback = std::function<void(const Utils::Result<QJsonObject> &, int errorCode)>;
+    struct RunningRequest
+    {
+        int id = 0;
+        RequestKind kind = RequestKind::Automatic;
+        TextPos position;
+        int revision = 0;
+        // The suggestion on screen which the reply is meant to replace.
+        const TextEditor::TextSuggestion *shown = nullptr;
+    };
+
     int sendRequest(const QString &method, const QJsonObject &params, RawCallback callback = {});
     void sendCancel(int requestId);
     void handleStdout();
     void handleStdoutLine(const QByteArray &line);
     void handleProcessDone();
-    void handleCompletions(const Utils::Result<Completions> &result,
-                           const TextPos &requestPosition,
+    void failPendingRequests(const QString &error);
+    void documentContentsChanged(TextEditor::TextDocument *document, int position, int charsAdded);
+    void watchEditor(TextEditor::TextEditorWidget *editor);
+    void handleCompletions(const Completions &result,
+                           const RunningRequest &request,
                            TextEditor::TextEditorWidget *editor);
+    bool isStillAt(TextEditor::TextEditorWidget *editor, const RunningRequest &request) const;
+    void showSuggestions(TextEditor::TextEditorWidget *editor,
+                         const QList<TextEditor::TextSuggestion::Data> &suggestions,
+                         int current);
 
     Utils::FilePath m_agentPath;
     Utils::Process *m_process = nullptr;
@@ -69,14 +97,13 @@ private:
     bool m_shuttingDown = false;
     int m_nextRequestId = 1;
     QHash<int, RawCallback> m_pendingRequests;
-    QHash<TextEditor::TextEditorWidget *, int> m_runningRequests;
+    QHash<TextEditor::TextEditorWidget *, RunningRequest> m_runningRequests;
     QHash<Utils::FilePath, int> m_documentVersions;
-    struct ScheduleData
-    {
-        int cursorPosition = -1;
-        QTimer *timer = nullptr;
-    };
-    QHash<TextEditor::TextEditorWidget *, ScheduleData> m_scheduledRequests;
+    // The documents the agent knows about, by the path it knows them by.
+    QHash<TextEditor::TextDocument *, Utils::FilePath> m_openedDocuments;
+    QSet<TextEditor::TextEditorWidget *> m_watchedEditors;
+    QHash<TextEditor::TextEditorWidget *, QTimer *> m_scheduledRequests;
+    QHash<TextEditor::TextEditorWidget *, int> m_scheduledPositions;
 };
 
 // The plugin owns the single shared client; the auth widget uses it via these.

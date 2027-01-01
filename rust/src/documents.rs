@@ -1,11 +1,14 @@
-use crate::protocol::TextPos;
 use std::collections::HashMap;
+use std::sync::Arc;
+
+const MAX_PREFIX_BYTES: usize = 8192;
+const MAX_SUFFIX_BYTES: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct Document {
     pub version: i64,
     pub language_id: String,
-    pub text: String,
+    pub text: Arc<str>,
 }
 
 #[derive(Debug, Default)]
@@ -20,7 +23,7 @@ impl DocumentStore {
             Document {
                 version,
                 language_id,
-                text,
+                text: text.into(),
             },
         );
     }
@@ -28,58 +31,38 @@ impl DocumentStore {
         if let Some(doc) = self.docs.get_mut(uri) {
             if version > doc.version {
                 doc.version = version;
-                doc.text = text;
+                doc.text = text.into();
             }
         }
     }
-    pub fn version(&self, uri: &str) -> Option<i64> {
-        self.docs.get(uri).map(|doc| doc.version)
+    pub fn get(&self, uri: &str) -> Option<&Document> {
+        self.docs.get(uri)
     }
     pub fn close(&mut self, uri: &str) {
         self.docs.remove(uri);
     }
-    /// Returns (prefix, suffix, language_id).
-    pub fn get_prompt_and_suffix(
-        &self,
-        uri: &str,
-        pos: TextPos,
-    ) -> Option<(String, String, String)> {
-        let doc = self.docs.get(uri)?;
-        prompt_and_suffix_for_text(&doc.text, pos, &doc.language_id)
-    }
 }
 
-/// Returns (prefix, suffix, language_id) for text given directly by the caller.
-pub fn prompt_and_suffix_for_text(
-    text: &str,
-    pos: TextPos,
-    language_id: &str,
-) -> Option<(String, String, String)> {
-    let offset = utf16_pos_to_byte_offset(text, pos.line, pos.character)?;
-    let prefix = cap_start(&text[..offset], 8192);
-    let suffix = cap_end(&text[offset..], 4096);
-    Some((prefix, suffix, language_id.to_string()))
+/// The part of the text before the cursor which is sent.
+pub fn prompt_window(prefix: &str) -> &str {
+    cap_start(prefix, MAX_PREFIX_BYTES)
 }
 
-fn cap_start(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
-    }
-    let mut start = s.len() - max;
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
-    }
-    s[start..].to_string()
-}
-fn cap_end(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
+/// The part of the text after the cursor which is sent.
+pub fn suffix_window(suffix: &str) -> &str {
+    let mut end = MAX_SUFFIX_BYTES.min(suffix.len());
+    while !suffix.is_char_boundary(end) {
         end -= 1;
     }
-    s[..end].to_string()
+    &suffix[..end]
+}
+
+fn cap_start(s: &str, max: usize) -> &str {
+    let mut start = s.len().saturating_sub(max);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
 }
 
 /// Convert 0-based line + UTF-16 column to byte offset. Clamps column to line end.
@@ -122,14 +105,12 @@ pub fn utf16_pos_to_byte_offset(text: &str, line: u32, utf16_col: u32) -> Option
         }
     }
     // At or past end: clamp to end of line.
-    let _ = i;
     Some(line_start + line_len_bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::TextPos;
 
     #[test]
     fn ascii_offset() {
@@ -160,96 +141,20 @@ mod tests {
     #[test]
     fn store_open_change_close() {
         let mut s = DocumentStore::default();
-        s.open("file:///a.cpp".into(), "cpp".into(), 1, "int x;\n".into());
-        let (pre, suf, lang) = s
-            .get_prompt_and_suffix(
-                "file:///a.cpp",
-                TextPos {
-                    line: 0,
-                    character: 4,
-                },
-            )
-            .unwrap();
-        assert_eq!(pre, "int ");
-        assert_eq!(suf, "x;\n");
-        assert_eq!(lang, "cpp");
-        // stale version ignored (character past EOL clamps to line end)
-        let text_of = |s: &DocumentStore, uri: &str| {
-            s.get_prompt_and_suffix(
-                uri,
-                TextPos {
-                    line: 0,
-                    character: 1000,
-                },
-            )
-            .map(|(pre, _, _)| pre)
-        };
-        s.change("file:///a.cpp", 1, "changed\n".into());
-        assert_eq!(text_of(&s, "file:///a.cpp").as_deref(), Some("int x;"));
-        s.change("file:///a.cpp", 2, "changed\n".into());
-        assert_eq!(text_of(&s, "file:///a.cpp").as_deref(), Some("changed"));
-        s.change("file:///unknown", 3, "x".into());
-        assert_eq!(text_of(&s, "file:///unknown"), None);
-        s.close("file:///a.cpp");
-        assert!(s
-            .get_prompt_and_suffix(
-                "file:///a.cpp",
-                TextPos {
-                    line: 0,
-                    character: 0
-                }
-            )
-            .is_none());
-    }
-    #[test]
-    fn prompt_for_text_fallback() {
-        let (pre, suf, lang) = prompt_and_suffix_for_text(
-            "int x;\n",
-            TextPos {
-                line: 0,
-                character: 4,
-            },
-            "cpp",
-        )
-        .unwrap();
-        assert_eq!(pre, "int ");
-        assert_eq!(suf, "x;\n");
-        assert_eq!(lang, "cpp");
-        assert!(prompt_and_suffix_for_text(
-            "abc\n",
-            TextPos {
-                line: 9,
-                character: 0
-            },
-            "cpp"
-        )
-        .is_none());
+        s.open("u".into(), "cpp".into(), 1, "int x;\n".into());
+        s.change("u", 1, "changed\n".into());
+        assert_eq!(&*s.get("u").unwrap().text, "int x;\n");
+        s.change("u", 2, "changed\n".into());
+        assert_eq!(&*s.get("u").unwrap().text, "changed\n");
+        s.change("unknown", 3, "x".into());
+        s.close("u");
+        assert!(s.get("u").is_none());
     }
     #[test]
     fn caps_bounded() {
-        let mut s = DocumentStore::default();
-        let big = "a".repeat(20000);
-        s.open("u".into(), "cpp".into(), 1, big.clone());
-        let (pre, suf, _) = s
-            .get_prompt_and_suffix(
-                "u",
-                TextPos {
-                    line: 0,
-                    character: 20000,
-                },
-            )
-            .unwrap();
-        assert!(pre.len() <= 8192);
-        assert!(suf.is_empty());
-        let (_, suf2, _) = s
-            .get_prompt_and_suffix(
-                "u",
-                TextPos {
-                    line: 0,
-                    character: 0,
-                },
-            )
-            .unwrap();
-        assert!(suf2.len() <= 4096);
+        let big = "\u{e4}".repeat(20000);
+        assert_eq!(prompt_window(&big).len(), MAX_PREFIX_BYTES);
+        assert_eq!(suffix_window(&big).len(), MAX_SUFFIX_BYTES);
+        assert_eq!(prompt_window("ab"), "ab");
     }
 }

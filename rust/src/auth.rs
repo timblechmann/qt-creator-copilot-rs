@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 // GitHub Copilot OAuth device-flow client ID (as used by copilot.vim / VS Code).
 // Verify before shipping live auth if GitHub rotates it.
 pub const COPILOT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
+const DEFAULT_API: &str = "https://api.githubcopilot.com";
 
 #[derive(Debug, Clone)]
 pub struct PendingDeviceAuth {
@@ -242,22 +243,12 @@ pub async fn exchange_copilot_token(
         .json()
         .await
         .map_err(|e| ExchangeError::Other(format!("invalid token response: {}", e)))?;
-    let (api_endpoint, proxy_endpoint) = match body.endpoints {
-        Some(e) => (
-            e.api
-                .unwrap_or_else(|| "https://proxy.individual.githubcopilot.com".to_string()),
-            e.proxy.unwrap_or_default(),
-        ),
-        None => (
-            "https://proxy.individual.githubcopilot.com".to_string(),
-            String::new(),
-        ),
-    };
+    let (api_endpoint, proxy_endpoint) = body.endpoints.map_or((None, None), |e| (e.api, e.proxy));
     Ok(SessionToken {
         token: body.token,
         expires_at_unix: body.expires_at,
-        api_endpoint,
-        proxy_endpoint,
+        api_endpoint: api_endpoint.unwrap_or_else(|| DEFAULT_API.to_string()),
+        proxy_endpoint: proxy_endpoint.unwrap_or_default(),
     })
 }
 
@@ -333,5 +324,20 @@ mod tests {
         assert_eq!(sess.token, "sess");
         assert_eq!(sess.api_endpoint, "https://proxy.example");
         assert!(sess.is_valid(0));
+    }
+
+    #[tokio::test]
+    async fn exchange_defaults_endpoints() {
+        let base = mock_server(vec![http_json("200 OK", r#"{"token":"s","expires_at":1}"#)]).await;
+        let client = crate::http::build_client(&crate::http::HttpConfig::default()).unwrap();
+        let cfg = HttpConfig {
+            github_enterprise_url: base,
+            ..Default::default()
+        };
+        let sess = exchange_copilot_token(&client, &cfg, "oauth")
+            .await
+            .unwrap();
+        assert_eq!(sess.api_endpoint, "https://api.githubcopilot.com");
+        assert!(sess.proxy_endpoint.is_empty());
     }
 }

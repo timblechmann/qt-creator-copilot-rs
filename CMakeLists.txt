@@ -145,6 +145,7 @@ add_qtc_plugin(CopilotRs
     authwidget.cpp authwidget.h
     copilotclient.cpp copilotclient.h
     copilotconstants.h
+    copilotcontext.cpp copilotcontext.h
     copiloticons.h
     copilotrequests.h
     copilotrsplugin.cpp

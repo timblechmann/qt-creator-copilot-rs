@@ -4,6 +4,7 @@
 #include "copilotsettings.h"
 
 #include "authwidget.h"
+#include "copilotclient.h"
 #include "copilotconstants.h"
 #include "copilottr.h"
 
@@ -19,6 +20,8 @@
 #include <utils/algorithm.h>
 #include <utils/layoutbuilder.h>
 
+#include <QStandardItem>
+
 using namespace ProjectExplorer;
 using namespace Utils;
 
@@ -31,6 +34,26 @@ static void initEnableAspect(BoolAspect &enableCopilot)
     enableCopilot.setLabelText(Tr::tr("Enable Copilot"));
     enableCopilot.setToolTip(Tr::tr("Enables the Copilot integration."));
     enableCopilot.setDefaultValue(false);
+}
+
+static QList<QStandardItem *> modelItems(const QList<std::pair<QString, QString>> &models,
+                                         const QString &current)
+{
+    const auto item = [](const QString &id, const QString &name) {
+        auto result = new QStandardItem(name);
+        result->setData(id);
+        return result;
+    };
+    QList<QStandardItem *> items{item({}, Tr::tr("Automatic"))};
+    bool hasCurrent = current.isEmpty();
+    for (const auto &[id, name] : models) {
+        items.append(item(id, name.isEmpty() ? id : name));
+        hasCurrent = hasCurrent || id == current;
+    }
+    // The list may be unavailable, which must not lose the selection.
+    if (!hasCurrent)
+        items.append(item(current, current));
+    return items;
 }
 
 CopilotSettings &settings()
@@ -72,6 +95,21 @@ CopilotSettings::CopilotSettings()
     githubEnterpriseUrl.setDefaultValue("");
     githubEnterpriseUrl.setToolTip(Tr::tr("The URL of your GitHub Enterprise server."));
 
+    model.setDisplayName(Tr::tr("Model"));
+    model.setSettingsKey("CopilotRs.Model");
+    model.setLabelText(Tr::tr("Model:"));
+    model.setDefaultValue("");
+    model.setToolTip(Tr::tr("The model producing the suggestions."));
+    model.setFillCallback([this](const StringSelectionAspect::ResultCallback &callback) {
+        callback(modelItems({}, model.volatileValue()));
+        CopilotClient *client = sharedCopilotClient();
+        if (client && client->reachable()) {
+            client->requestListModels([this, callback](const auto &models) {
+                callback(modelItems(models, model.volatileValue()));
+            });
+        }
+    });
+
     initEnableAspect(enableCopilot);
 
     readSettings();
@@ -79,6 +117,7 @@ CopilotSettings::CopilotSettings()
     // TODO: As a workaround we set the enabler after reading the settings, as that does not signal
     // a change.
     autoComplete.setEnabler(&enableCopilot);
+    model.setEnabler(&enableCopilot);
     githubEnterpriseUrl.setEnabler(&enableCopilot);
 
     proxy.setEnabler(&enableCopilot);
@@ -86,6 +125,9 @@ CopilotSettings::CopilotSettings()
 
     setLayouter([this] {
         using namespace Layouting;
+
+        // Does nothing the first time, as the list is filled on creation then.
+        model.refill();
 
         // clang-format off
 
@@ -113,6 +155,7 @@ CopilotSettings::CopilotSettings()
                 new AuthWidget, br,
                 enableCopilot, br,
                 autoComplete, br,
+                model, br,
                 githubEnterpriseUrl, br,
                 hr, br,
                 proxy, br,

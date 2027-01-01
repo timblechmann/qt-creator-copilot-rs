@@ -91,6 +91,9 @@ pub struct ConfigureParams {
     pub editor_version: String,
     #[serde(default)]
     pub plugin_version: String,
+    /// Empty for the service's default.
+    #[serde(default)]
+    pub model: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,6 +159,9 @@ pub struct GetCompletionsParams {
     /// Full document text, used as a fallback if the document is not in the store.
     #[serde(default)]
     pub text: String,
+    /// Requested by the user rather than by typing.
+    #[serde(default)]
+    pub explicit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

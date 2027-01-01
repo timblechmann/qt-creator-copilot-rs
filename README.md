@@ -42,6 +42,8 @@ from the project's settings.
 - **Auto request** — request a suggestion automatically 500 ms after you stop
   typing (on by default). When off, trigger one manually with
   *Request Copilot Suggestion*.
+- **Model** — the completion model to use; *Automatic* takes the service's
+  default.
 - **GitHub Enterprise URL** — for GitHub Enterprise Server instances.
 - **Proxy / Reject unauthorized** — use a proxy server for the connection,
   and whether to accept certificates the proxy presents.

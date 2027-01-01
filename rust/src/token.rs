@@ -16,6 +16,16 @@ pub struct SessionToken {
     pub proxy_endpoint: String,
 }
 impl SessionToken {
+    #[cfg(test)]
+    pub fn for_test(token: &str) -> Self {
+        Self {
+            token: token.into(),
+            expires_at_unix: 0,
+            api_endpoint: String::new(),
+            proxy_endpoint: String::new(),
+        }
+    }
+
     pub fn is_valid(&self, now_unix: i64) -> bool {
         self.expires_at_unix > now_unix + 60
     }
@@ -93,10 +103,8 @@ mod tests {
     #[test]
     fn session_validity() {
         let s = SessionToken {
-            token: "t".into(),
             expires_at_unix: 1000,
-            api_endpoint: String::new(),
-            proxy_endpoint: String::new(),
+            ..SessionToken::for_test("t")
         };
         assert!(s.is_valid(900));
         assert!(!s.is_valid(950));

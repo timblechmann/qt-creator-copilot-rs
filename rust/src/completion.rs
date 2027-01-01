@@ -1,153 +1,152 @@
 use crate::http::{editor_plugin_header, editor_version_header, HttpConfig};
-use crate::protocol::{CompletionItem, GetCompletionsParams, TextRange};
 use crate::token::SessionToken;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
-use tokio_util::sync::CancellationToken;
+use std::collections::BTreeMap;
+use std::fmt;
+
+const DEFAULT_PROXY: &str = "https://proxy.individual.githubcopilot.com";
 
 #[derive(Debug)]
-pub enum CompletionError {
-    Cancelled,
-    Other(String),
-}
-impl std::fmt::Display for CompletionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Cancelled => write!(f, "cancelled"),
-            Self::Other(m) => write!(f, "{}", m),
-        }
+pub struct CompletionError(pub String);
+
+impl fmt::Display for CompletionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
 #[derive(Debug, Deserialize)]
-struct CompletionsApiResponse {
+struct Chunk {
     #[serde(default)]
-    choices: Vec<Choice>,
+    choices: Vec<ChunkChoice>,
 }
+
 #[derive(Debug, Deserialize)]
-struct Choice {
+struct ChunkChoice {
     #[serde(default)]
     text: String,
     #[serde(default)]
-    index: usize,
+    index: Option<usize>,
 }
 
 /// Parse a completions response body into one text per choice.
 ///
 /// The proxy endpoint requires streaming: the body is SSE with `data: {...}`
 /// lines whose choice text fragments are deltas to concatenate per choice
-/// index, terminated by `data: [DONE]`. A plain JSON body (single chunk) is
-/// handled by the same accumulation.
+/// index, terminated by `data: [DONE]`. A plain JSON body is accepted as well.
 pub fn parse_completions_body(body: &str) -> Vec<String> {
-    let mut by_index: BTreeMap<usize, String> = BTreeMap::new();
-    let mut saw_data = false;
-    for line in body.lines() {
-        let line = line.trim();
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        saw_data = true;
-        let data = data.trim();
-        if data == "[DONE]" {
-            break;
-        }
-        let Ok(resp) = serde_json::from_str::<CompletionsApiResponse>(data) else {
-            continue;
-        };
-        for choice in resp.choices {
-            by_index
-                .entry(choice.index)
-                .or_default()
-                .push_str(&choice.text);
-        }
-    }
-    if !saw_data {
-        if let Ok(resp) = serde_json::from_str::<CompletionsApiResponse>(body) {
-            for (i, choice) in resp.choices.into_iter().enumerate() {
-                let idx = if body.matches("\"index\"").count() > 1 {
-                    choice.index
-                } else {
-                    i
-                };
-                by_index.insert(idx, choice.text);
+    let mut choices: BTreeMap<usize, String> = BTreeMap::new();
+    let mut apply = |json: &str| {
+        if let Ok(chunk) = serde_json::from_str::<Chunk>(json) {
+            for (position, part) in chunk.choices.into_iter().enumerate() {
+                let index = part.index.unwrap_or(position);
+                choices.entry(index).or_default().push_str(&part.text);
             }
         }
-    }
-    by_index.into_values().collect()
-}
-
-/// Map raw choice texts to CompletionItems, deduplicating by trimmed text.
-pub fn map_choices(texts: Vec<String>, params: &GetCompletionsParams) -> Vec<CompletionItem> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for text in texts {
-        if !seen.insert(text.trim().to_string()) {
-            continue;
-        }
-        out.push(CompletionItem {
-            text: text.clone(),
-            display_text: text,
-            uuid: uuid::Uuid::new_v4().to_string(),
-            position: params.position,
-            range: TextRange {
-                start: params.position,
-                end: params.position,
-            },
-        });
-    }
-    out
-}
-
-pub fn completions_url(session: &SessionToken) -> String {
-    // The legacy completions endpoint lives on the proxy host from the token
-    // exchange response (e.g. https://proxy.business.githubcopilot.com);
-    // endpoints.api only serves chat completions.
-    let base = if !session.proxy_endpoint.trim().is_empty() {
-        session.proxy_endpoint.trim_end_matches('/').to_string()
-    } else if !session.api_endpoint.trim().is_empty() {
-        session.api_endpoint.trim_end_matches('/').to_string()
-    } else {
-        "https://proxy.individual.githubcopilot.com".to_string()
     };
-    format!("{}/v1/engines/copilot-codex/completions", base)
+    let data: Vec<&str> = body
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("data:"))
+        .map(str::trim)
+        .collect();
+    if data.is_empty() {
+        apply(body);
+    }
+    data.into_iter()
+        .take_while(|data| *data != "[DONE]")
+        .for_each(&mut apply);
+    choices.into_values().collect()
 }
 
+pub fn stops_for_language(language: &str) -> &'static [&'static str] {
+    match language {
+        "markdown" => &["\n\n\n"],
+        "python" => &["\ndef ", "\nclass ", "\nif ", "\n\n#"],
+        _ => &["\n\n\n", "\n```"],
+    }
+}
+
+/// Indentation of the first non-blank line after the cursor's line.
+pub fn next_indent(suffix: &str) -> usize {
+    suffix
+        .split('\n')
+        .skip(1)
+        .find(|line| !line.trim().is_empty())
+        .map_or(0, |line| {
+            line.chars().take_while(|c| c.is_whitespace()).count()
+        })
+}
+
+pub struct CompletionRequest<'a> {
+    pub model: &'a str,
+    pub prompt: &'a str,
+    pub suffix: &'a str,
+    pub language: &'a str,
+    pub explicit: bool,
+}
+
+impl CompletionRequest<'_> {
+    pub fn choices(&self) -> usize {
+        choices_for(self.explicit)
+    }
+
+    pub fn payload(&self) -> serde_json::Value {
+        let language = if self.language.is_empty() {
+            "unknown"
+        } else {
+            self.language
+        };
+        serde_json::json!({
+            "prompt": self.prompt,
+            "suffix": self.suffix,
+            "max_tokens": 500,
+            "temperature": if self.explicit { 0.2 } else { 0.0 },
+            "top_p": 1.0,
+            "n": self.choices(),
+            "stop": stops_for_language(language),
+            "stream": true,
+            "extra": {
+                "language": language,
+                "next_indent": next_indent(self.suffix),
+                "trim_by_indentation": true,
+            }
+        })
+    }
+}
+
+pub fn choices_for(explicit: bool) -> usize {
+    if explicit {
+        3
+    } else {
+        1
+    }
+}
+
+pub fn completions_url(session: &SessionToken, model: &str) -> String {
+    // The legacy completions endpoint lives on the proxy host from the token
+    // exchange response; endpoints.api does not serve it.
+    let proxy = session.proxy_endpoint.trim().trim_end_matches('/');
+    let base = if proxy.is_empty() {
+        DEFAULT_PROXY
+    } else {
+        proxy
+    };
+    format!("{}/v1/engines/{}/completions", base, model)
+}
+
+/// Dropping the returned future aborts the HTTP request.
 pub async fn request_completions(
     client: &reqwest::Client,
     cfg: &HttpConfig,
     session: &SessionToken,
-    params: &GetCompletionsParams,
-    prefix: &str,
-    suffix: &str,
-    cancel_token: &CancellationToken,
-) -> Result<Vec<CompletionItem>, CompletionError> {
-    let language = if params.language_id.is_empty() {
-        "unknown".to_string()
-    } else {
-        params.language_id.clone()
-    };
-    let payload = serde_json::json!({
-        "prompt": prefix,
-        "suffix": suffix,
-        "max_tokens": 500,
-        "temperature": 0.0,
-        "top_p": 1.0,
-        "n": 3,
-        "stop": ["\n\n\n"],
-        "stream": true,
-        "extra": {
-            "language": language,
-            "next_indent": 0,
-            "trim_by_indentation": true,
-        }
-    });
-    let url = completions_url(session);
+    request: &CompletionRequest<'_>,
+) -> Result<Vec<String>, CompletionError> {
     let mut req = client
-        .post(&url)
+        .post(completions_url(session, request.model))
         .header("Authorization", format!("Bearer {}", session.token))
         .header("Content-Type", "application/json")
         .header("Copilot-Integration-Id", "vscode-chat")
-        .json(&payload);
+        .json(&request.payload());
     let ev = editor_version_header(cfg);
     if !ev.is_empty() {
         req = req.header("Editor-Version", ev);
@@ -157,107 +156,91 @@ pub async fn request_completions(
         req = req.header("Editor-Plugin-Version", ep);
     }
 
-    let fut = async {
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| CompletionError::Other(format!("completions request failed: {}", e)))?;
-        let status = resp.status();
-        let body_text = resp.text().await.map_err(|e| {
-            CompletionError::Other(format!("failed to read completions response: {}", e))
-        })?;
-        if !status.is_success() {
-            return Err(CompletionError::Other(format!(
-                "completions request failed with HTTP {}: {}",
-                status,
-                body_text.chars().take(300).collect::<String>()
-            )));
-        }
-        Ok::<Vec<CompletionItem>, CompletionError>(map_choices(
-            parse_completions_body(&body_text),
-            params,
-        ))
-    };
-    tokio::select! {
-        _ = cancel_token.cancelled() => Err(CompletionError::Cancelled),
-        r = fut => r,
+    let response = req
+        .send()
+        .await
+        .map_err(|e| CompletionError(format!("completions request failed: {}", e)))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(CompletionError(format!(
+            "completions request failed with HTTP {}: {}",
+            status,
+            body.chars().take(300).collect::<String>()
+        )));
     }
+
+    let body = response
+        .text()
+        .await
+        .map_err(|e| CompletionError(format!("failed to read completions response: {}", e)))?;
+    Ok(parse_completions_body(&body))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::TextPos;
+    use crate::testutil::event;
 
-    fn params() -> GetCompletionsParams {
-        GetCompletionsParams {
-            uri: "file:///a.cpp".into(),
-            version: 1,
-            position: TextPos {
-                line: 0,
-                character: 4,
-            },
-            language_id: "cpp".into(),
-            _tab_size: 4,
-            _insert_spaces: true,
-            text: String::new(),
+    fn session(proxy: &str) -> SessionToken {
+        SessionToken {
+            proxy_endpoint: proxy.into(),
+            ..SessionToken::for_test("t")
         }
     }
+
     #[test]
-    fn dedup_and_map() {
-        let items = map_choices(
-            vec![" foo ".into(), "foo".into(), " bar".into(), " foo ".into()],
-            &params(),
-        );
-        assert_eq!(items.len(), 2);
+    fn url_uses_proxy_and_model() {
         assert_eq!(
-            items[0].position,
-            TextPos {
-                line: 0,
-                character: 4
-            }
+            completions_url(&session(""), "m"),
+            "https://proxy.individual.githubcopilot.com/v1/engines/m/completions"
         );
-        assert_eq!(items[0].range.start, items[0].range.end);
-        assert!(!items[0].uuid.is_empty());
-        assert_ne!(items[0].uuid, items[1].uuid);
+        assert_eq!(
+            completions_url(&session("https://proxy.example/"), "m"),
+            "https://proxy.example/v1/engines/m/completions"
+        );
     }
+
     #[test]
-    fn url_fallback_and_suffix() {
-        let s = SessionToken {
-            token: "t".into(),
-            expires_at_unix: 0,
-            api_endpoint: String::new(),
-            proxy_endpoint: String::new(),
+    fn automatic_and_explicit_parameters() {
+        let mut request = CompletionRequest {
+            model: "m",
+            prompt: "a",
+            suffix: "",
+            language: "python",
+            explicit: false,
         };
-        assert_eq!(
-            completions_url(&s),
-            "https://proxy.individual.githubcopilot.com/v1/engines/copilot-codex/completions"
-        );
-        let s2 = SessionToken {
-            token: "t".into(),
-            expires_at_unix: 0,
-            api_endpoint: "https://api.example".into(),
-            proxy_endpoint: "https://proxy.example/".into(),
-        };
-        assert_eq!(
-            completions_url(&s2),
-            "https://proxy.example/v1/engines/copilot-codex/completions"
-        );
+        let payload = request.payload();
+        assert_eq!(payload["n"], 1);
+        assert_eq!(payload["temperature"], 0.0);
+        assert_eq!(payload["stop"][0], "\ndef ");
+        assert!(payload.get("prompt_tokens").is_none());
+        request.explicit = true;
+        request.language = "cpp";
+        let payload = request.payload();
+        assert_eq!(payload["n"], 3);
+        assert_eq!(payload["temperature"], 0.2);
+        assert_eq!(payload["stop"], serde_json::json!(["\n\n\n", "\n```"]));
+        assert_eq!(stops_for_language("markdown"), ["\n\n\n"]);
     }
+
     #[test]
-    fn parse_sse_deltas() {
-        let body = "data: {\"choices\":[{\"index\":0,\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"text\":\"return\",\"index\":1,\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"text\":\" a\",\"index\":1,\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"text\":\"return a;\",\"index\":0,\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n";
-        assert_eq!(
-            parse_completions_body(body),
-            vec!["return a;".to_string(), "return a".to_string()]
-        );
+    fn next_indentation() {
+        assert_eq!(next_indent(""), 0);
+        assert_eq!(next_indent(") {\n\n        x();\n    }"), 8);
+        assert_eq!(next_indent("rest\n}"), 0);
+        assert_eq!(next_indent("\n\t\tfoo"), 2);
+        assert_eq!(next_indent("    only the current line"), 0);
     }
+
     #[test]
-    fn parse_plain_json() {
+    fn parses_deltas_and_plain_json() {
+        let body = event(1, "return", false)
+            + &event(0, "first", true)
+            + &event(1, " a", true)
+            + "data: [DONE]\n";
+        assert_eq!(parse_completions_body(&body), ["first", "return a"]);
         let body = r#"{"choices":[{"text":"one"},{"text":"two"}]}"#;
-        assert_eq!(
-            parse_completions_body(body),
-            vec!["one".to_string(), "two".to_string()]
-        );
+        assert_eq!(parse_completions_body(body), ["one", "two"]);
     }
 }

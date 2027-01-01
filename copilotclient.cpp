@@ -3,6 +3,7 @@
 
 #include "copilotclient.h"
 
+#include "copilotcontext.h"
 #include "copilotsettings.h"
 
 #include <coreplugin/editormanager/documentmodel.h>
@@ -34,6 +35,9 @@ using namespace Core;
 
 static Q_LOGGING_CATEGORY(copilotClientLog, "qtc.copilotrs.client", QtWarningMsg)
 
+constexpr int requestDelayMs = 500;
+constexpr int cancelledErrorCode = -32800;
+
 namespace CopilotRs::Internal {
 
 static QPointer<CopilotClient> &sharedClientStorage()
@@ -55,12 +59,6 @@ void setSharedCopilotClient(CopilotClient *client)
 static QString uriForFile(const FilePath &filePath)
 {
     return filePath.toUrl().toString();
-}
-
-static QString languageIdFor(TextDocument *document)
-{
-    const QString suffix = document->filePath().suffix();
-    return suffix.isEmpty() ? document->mimeType() : suffix;
 }
 
 static TextPos positionOfCursor(const QTextCursor &cursor)
@@ -145,13 +143,7 @@ void CopilotClient::shutdown()
     m_shuttingDown = true;
     m_reachable = false;
 
-    auto pending = m_pendingRequests;
-    m_pendingRequests.clear();
-    m_runningRequests.clear();
-    for (auto &callback : pending) {
-        if (callback)
-            callback(Utils::ResultError("Copilot agent shut down."));
-    }
+    failPendingRequests("Copilot agent shut down.");
 
     if (m_process && m_process->state() != ProcessState::NotRunning) {
         m_process->closeWriteChannel();
@@ -176,14 +168,19 @@ void CopilotClient::handleProcessDone()
         emit finished();
         return;
     }
-    auto pending = m_pendingRequests;
+    failPendingRequests("Copilot agent exited unexpectedly.");
+    emit finished();
+}
+
+void CopilotClient::failPendingRequests(const QString &error)
+{
+    const auto pending = m_pendingRequests;
     m_pendingRequests.clear();
     m_runningRequests.clear();
-    for (auto &callback : pending) {
+    for (const RawCallback &callback : pending) {
         if (callback)
-            callback(Utils::ResultError("Copilot agent exited unexpectedly."));
+            callback(Utils::ResultError(error), 0);
     }
-    emit finished();
 }
 
 void CopilotClient::handleStdout()
@@ -237,10 +234,11 @@ void CopilotClient::handleStdoutLine(const QByteArray &line)
     if (!callback)
         return;
     if (obj.contains("error")) {
-        callback(Utils::ResultError(
-            obj.value("error").toObject().value("message").toString()));
+        const QJsonObject error = obj.value("error").toObject();
+        callback(Utils::ResultError(error.value("message").toString()),
+                 error.value("code").toInt());
     } else {
-        callback(obj.value("result").toObject());
+        callback(obj.value("result").toObject(), 0);
     }
 }
 
@@ -248,16 +246,13 @@ int CopilotClient::sendRequest(const QString &method, const QJsonObject &params,
                                RawCallback callback)
 {
     const int id = m_nextRequestId++;
-    if (callback)
-        m_pendingRequests.insert(id, std::move(callback));
     if (!m_process || m_process->state() == ProcessState::NotRunning) {
-        if (m_pendingRequests.contains(id)) {
-            auto cb = m_pendingRequests.take(id);
-            if (cb)
-                cb(Utils::ResultError("Copilot agent is not running."));
-        }
+        if (callback)
+            callback(Utils::ResultError("Copilot agent is not running."), 0);
         return id;
     }
+    if (callback)
+        m_pendingRequests.insert(id, std::move(callback));
     const QJsonObject request{{"id", id}, {"method", method}, {"params", params}};
     const QByteArray data = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
     m_process->writeRaw(data);
@@ -277,7 +272,8 @@ void CopilotClient::applyConfiguration()
                  {"proxyRejectUnauthorized", settings().proxyRejectUnauthorized()},
                  {"editorName", qApp->applicationName()},
                  {"editorVersion", qApp->applicationVersion()},
-                 {"pluginVersion", qApp->applicationVersion()}});
+                 {"pluginVersion", qApp->applicationVersion()},
+                 {"model", settings().model()}});
 }
 
 void CopilotClient::openDocument(TextDocument *document)
@@ -293,6 +289,8 @@ void CopilotClient::openDocument(TextDocument *document)
                  {"languageId", languageIdFor(document)},
                  {"version", version},
                  {"text", document->plainText()}});
+    if (m_process && m_process->state() != ProcessState::NotRunning)
+        m_openedDocuments.insert(document, filePath);
 
     // Qt::UniqueConnection does not support functor connections, so
     // disconnect any previous handler for this document first. openDocument()
@@ -301,168 +299,191 @@ void CopilotClient::openDocument(TextDocument *document)
     connect(document,
             &TextDocument::contentsChangedWithPosition,
             this,
-            [this, document](int position, int charsRemoved, int charsAdded) {
-                Q_UNUSED(charsRemoved)
-                const FilePath path = document->filePath();
-                const int newVersion = ++m_documentVersions[path];
-                sendRequest("documentChange",
-                            {{"uri", uriForFile(path)},
-                             {"version", newVersion},
-                             {"text", document->plainText()}});
-
-                if (!settings().autoComplete())
-                    return;
-
-                auto *project = ProjectManager::projectForFile(path);
-                if (!isCopilotEnabled(project))
-                    return;
-
-                auto *textEditor = BaseTextEditor::currentTextEditor();
-                if (!textEditor || textEditor->document() != document)
-                    return;
-                TextEditorWidget *widget = textEditor->editorWidget();
-                if (widget->isReadOnly() || widget->multiTextCursor().hasMultipleCursors())
-                    return;
-                const int cursorPosition = widget->textCursor().position();
-                if (cursorPosition < position || cursorPosition > position + charsAdded)
-                    return;
-                scheduleRequest(widget);
+            [this, document](int position, int, int charsAdded) {
+                documentContentsChanged(document, position, charsAdded);
             });
+    connect(document, &QObject::destroyed, this, [this, document] {
+        m_openedDocuments.remove(document);
+    });
+}
+
+void CopilotClient::documentContentsChanged(TextDocument *document, int position, int charsAdded)
+{
+    const FilePath path = document->filePath();
+    if (!isCopilotEnabled(ProjectManager::projectForFile(path))) {
+        if (m_openedDocuments.contains(document))
+            closeDocument(document);
+        return;
+    }
+
+    const FilePath openedPath = m_openedDocuments.value(document);
+    if (openedPath != path) {
+        // Saved under another name, or Copilot was disabled for it until now.
+        if (!openedPath.isEmpty())
+            closeDocument(document);
+        openDocument(document);
+    } else {
+        const int newVersion = ++m_documentVersions[path];
+        sendRequest("documentChange",
+                    {{"uri", uriForFile(path)},
+                     {"version", newVersion},
+                     {"text", document->plainText()}});
+    }
+
+    if (!settings().autoComplete())
+        return;
+
+    auto *textEditor = BaseTextEditor::currentTextEditor();
+    if (!textEditor || textEditor->document() != document)
+        return;
+    TextEditorWidget *widget = textEditor->editorWidget();
+    if (widget->isReadOnly() || widget->multiTextCursor().hasMultipleCursors())
+        return;
+    const int cursorPosition = widget->textCursor().position();
+    if (cursorPosition < position || cursorPosition > position + charsAdded)
+        return;
+    scheduleRequest(widget);
 }
 
 void CopilotClient::closeDocument(TextDocument *document)
 {
-    const FilePath filePath = document->filePath();
+    FilePath filePath = m_openedDocuments.take(document);
+    if (filePath.isEmpty())
+        filePath = document->filePath();
     m_documentVersions.remove(filePath);
     sendRequest("documentClose", {{"uri", uriForFile(filePath)}});
+}
+
+void CopilotClient::watchEditor(TextEditorWidget *editor)
+{
+    if (m_watchedEditors.contains(editor))
+        return;
+    m_watchedEditors.insert(editor);
+    connect(editor, &TextEditorWidget::destroyed, this, [this, editor] {
+        delete m_scheduledRequests.take(editor);
+        m_scheduledPositions.remove(editor);
+        m_watchedEditors.remove(editor);
+        cancelRunningRequest(editor);
+    });
+    connect(editor, &TextEditorWidget::cursorPositionChanged, this, [this, editor] {
+        cancelRunningRequest(editor);
+    });
 }
 
 void CopilotClient::scheduleRequest(TextEditorWidget *editor)
 {
     cancelRunningRequest(editor);
+    watchEditor(editor);
 
-    auto it = m_scheduledRequests.find(editor);
-    if (it == m_scheduledRequests.end()) {
-        auto *timer = new QTimer(this);
+    QTimer *&timer = m_scheduledRequests[editor];
+    if (!timer) {
+        timer = new QTimer(this);
         timer->setSingleShot(true);
-        connect(timer, &QTimer::timeout, this, [this, editor]() {
-            auto schedIt = m_scheduledRequests.find(editor);
-            if (schedIt != m_scheduledRequests.end()
-                && schedIt->cursorPosition == editor->textCursor().position())
-                requestCompletions(editor);
+        connect(timer, &QTimer::timeout, this, [this, editor] {
+            if (m_scheduledPositions.value(editor, -1) == editor->textCursor().position())
+                requestCompletions(editor, RequestKind::Automatic);
         });
-        connect(editor, &TextEditorWidget::destroyed, this, [this, editor]() {
-            auto schedIt = m_scheduledRequests.find(editor);
-            if (schedIt != m_scheduledRequests.end()) {
-                delete schedIt->timer;
-                m_scheduledRequests.erase(schedIt);
-            }
-            cancelRunningRequest(editor);
-        });
-        connect(editor, &TextEditorWidget::cursorPositionChanged, this, [this, editor] {
-            cancelRunningRequest(editor);
-        });
-        it = m_scheduledRequests.insert(editor, {editor->textCursor().position(), timer});
-    } else {
-        it->cursorPosition = editor->textCursor().position();
     }
-    it->timer->start(500);
+    m_scheduledPositions.insert(editor, editor->textCursor().position());
+    timer->start(requestDelayMs);
 }
 
-void CopilotClient::requestCompletions(TextEditorWidget *editor)
+// A suggestion which has been accepted or typed completely stays in the editor
+// although there is nothing left of it to show.
+static void discardConsumedSuggestion(TextEditorWidget *editor)
 {
-    auto *project = ProjectManager::projectForFile(editor->textDocument()->filePath());
+    TextSuggestion *suggestion = editor->currentSuggestion();
+    if (suggestion
+        && suggestion->replacementDocument()->toPlainText() == editor->textCursor().block().text()) {
+        editor->clearSuggestion();
+    }
+}
+
+void CopilotClient::requestCompletions(TextEditorWidget *editor, RequestKind kind)
+{
+    TextDocument *document = editor->textDocument();
+    auto *project = ProjectManager::projectForFile(document->filePath());
 
     if (!isCopilotEnabled(project))
         return;
 
+    const bool alternatives = kind == RequestKind::NextAlternative
+                              || kind == RequestKind::PreviousAlternative;
+    discardConsumedSuggestion(editor);
     MultiTextCursor cursor = editor->multiTextCursor();
-    if (cursor.hasMultipleCursors() || cursor.hasSelection() || editor->suggestionVisible())
+    if (cursor.hasMultipleCursors() || cursor.hasSelection()
+        || (editor->suggestionVisible() && !alternatives)) {
         return;
+    }
 
-    const FilePath filePath = editor->textDocument()->filePath();
+    cancelRunningRequest(editor);
+    watchEditor(editor);
+
+    const FilePath filePath = document->filePath();
     const TextPos position = positionOfCursor(cursor.mainCursor());
-    const int version = m_documentVersions.value(filePath, 0);
     qCDebug(copilotClientLog) << "Requesting completions for" << uriForFile(filePath)
                               << "at line" << position.line << "character" << position.character;
-    // Include the full text so the agent can answer even if it missed the
-    // documentOpen/documentChange sync for this URI.
     QJsonObject params{{"uri", uriForFile(filePath)},
-                       {"version", version},
+                       {"version", m_documentVersions.value(filePath, 0)},
                        {"position", toJson(position)},
-                       {"languageId", languageIdFor(editor->textDocument())},
+                       {"languageId", languageIdFor(document)},
+                       {"explicit", kind != RequestKind::Automatic},
                        {"tabSize", 4},
-                       {"insertSpaces", true},
-                       {"text", editor->textDocument()->plainText()}};
-    const int requestId = sendRequest(
+                       {"insertSpaces", true}};
+    // The agent only needs the text if it does not have the document.
+    if (m_openedDocuments.value(document) != filePath)
+        params.insert("text", document->plainText());
+
+    const int requestId = m_nextRequestId;
+    RunningRequest request{requestId, kind, position, editor->document()->revision()};
+    if (alternatives)
+        request.shown = editor->currentSuggestion();
+    m_runningRequests.insert(editor, request);
+
+    sendRequest(
         "getCompletions",
         params,
-        [this, editor = QPointer<TextEditorWidget>(editor), position](
-            const Utils::Result<QJsonObject> &result) {
-            QTC_ASSERT(editor, return);
+        [this, editor = QPointer<TextEditorWidget>(editor), requestId](
+            const Utils::Result<QJsonObject> &result, int errorCode) {
+            // Replies to requests which have been replaced are of no interest.
+            if (!editor || m_runningRequests.value(editor).id != requestId)
+                return;
+            const RunningRequest request = m_runningRequests.take(editor);
             if (!result) {
-                m_runningRequests.remove(editor);
-                qCWarning(copilotClientLog) << result.error();
+                if (errorCode != cancelledErrorCode)
+                    qCWarning(copilotClientLog) << result.error();
                 return;
             }
-            handleCompletions(completionsFromJson(*result), position, editor);
+            handleCompletions(completionsFromJson(*result), request, editor);
         });
-    m_runningRequests[editor] = requestId;
 }
 
-void CopilotClient::handleCompletions(const Utils::Result<Completions> &result,
-                                      const TextPos &requestPosition,
-                                      TextEditorWidget *editor)
+bool CopilotClient::isStillAt(TextEditorWidget *editor, const RunningRequest &request) const
 {
-    m_runningRequests.remove(editor);
-    if (!result) {
-        qCCritical(copilotClientLog) << result.error();
-        return;
-    }
-    qCDebug(copilotClientLog) << "Received" << result->completions.size() << "completions";
-
     const MultiTextCursor cursors = editor->multiTextCursor();
-    if (cursors.hasMultipleCursors()) {
-        qCDebug(copilotClientLog) << "Dropping completions: multiple cursors";
-        return;
-    }
+    return !cursors.hasMultipleCursors() && !cursors.hasSelection()
+           && editor->document()->revision() == request.revision
+           && cursors.mainCursor().position()
+                  == positionInDocument(request.position, editor->document());
+}
 
-    if (cursors.hasSelection()
-        || cursors.mainCursor().position()
-               != positionInDocument(requestPosition, editor->document())) {
-        qCDebug(copilotClientLog)
-            << "Dropping completions: cursor moved or selection, expected position"
-            << positionInDocument(requestPosition, editor->document()) << "at line"
-            << requestPosition.line << "character" << requestPosition.character << "but cursor is at"
-            << cursors.mainCursor().position() << "hasSelection=" << cursors.hasSelection();
-        return;
-    }
-
-    auto isValidCompletion = [](const Completion &completion) {
-        return !completion.text.trimmed().isEmpty();
+static QList<TextSuggestion::Data> toSuggestions(const Completions &completions,
+                                                 QTextDocument *document)
+{
+    auto toTextPos = [](const TextPos &pos) {
+        return Text::Position{pos.line + 1, pos.character};
     };
-    QList<Completion> completions = Utils::filtered(result->completions, isValidCompletion);
 
-    for (Completion &completion : completions) {
-        if (completion.range.start.line != completion.range.end.line)
-            continue; // do not remove trailing whitespaces for multi-line replacements
-
-        const QString completionText = completion.text;
-        const int end = int(completionText.size()) - 1; // empty strings have been removed above
-        int delta = 0;
-        while (delta <= end && completionText[end - delta].isSpace())
-            ++delta;
-
-        if (delta > 0)
-            completion.text = completionText.chopped(delta);
-    }
-    qCDebug(copilotClientLog) << "Valid completions:" << completions.size();
-    if (completions.isEmpty())
-        return;
-    auto suggestions = Utils::transform(completions, [editor](const Completion &c) {
-        auto toTextPos = [](const TextPos &pos) {
-            return Text::Position{pos.line + 1, pos.character};
-        };
+    QList<TextSuggestion::Data> suggestions;
+    for (const Completion &c : completions.completions) {
+        QString completionText = c.text;
+        // Do not remove trailing whitespaces for multi-line replacements.
+        if (c.range.start.line == c.range.end.line) {
+            while (!completionText.isEmpty() && completionText.back().isSpace())
+                completionText.chop(1);
+        }
+        if (completionText.trimmed().isEmpty())
+            continue;
 
         // TextSuggestion replaces the whole block with Data.text when applied
         // and draws the replacement document in place of the block, so the
@@ -470,25 +491,95 @@ void CopilotClient::handleCompletions(const Utils::Result<Completions> &result,
         // completion, and the suffix after the range. The range starts at
         // the beginning of the line so that filtering while typing compares
         // against the line prefix.
-        QString text = c.text;
+        QString text = completionText;
         Text::Range range{toTextPos(c.range.start), toTextPos(c.range.end)};
         if (c.range.start.line == c.range.end.line) {
-            const QTextBlock block = editor->document()->findBlockByNumber(c.range.start.line);
+            const QTextBlock block = document->findBlockByNumber(c.range.start.line);
             if (block.isValid()) {
                 const QString blockText = block.text();
-                text = blockText.left(c.range.start.character) + c.text
+                text = blockText.left(c.range.start.character) + completionText
                        + blockText.mid(c.range.end.character);
                 range.begin = {c.range.start.line + 1, 0};
             }
         }
-        return TextSuggestion::Data{range, toTextPos(c.position), text};
+        suggestions.append({range, toTextPos(c.position), text});
+    }
+    return suggestions;
+}
+
+static int indexOfText(const QList<TextSuggestion::Data> &suggestions, const QString &text)
+{
+    return Utils::indexOf(suggestions, [&text](const TextSuggestion::Data &suggestion) {
+        return suggestion.text == text;
     });
-    qCDebug(copilotClientLog) << "Inserting suggestion, suggestionVisible before:"
-                              << editor->suggestionVisible();
+}
+
+void CopilotClient::showSuggestions(TextEditorWidget *editor,
+                                    const QList<TextSuggestion::Data> &suggestions,
+                                    int current)
+{
     editor->insertSuggestion(
-        std::make_unique<TextEditor::CyclicSuggestion>(suggestions, editor->document()));
-    qCDebug(copilotClientLog) << "After insert: suggestionVisible=" << editor->suggestionVisible()
-                              << "currentSuggestion=" << (editor->currentSuggestion() != nullptr);
+        std::make_unique<CyclicSuggestion>(suggestions, editor->document(), current));
+}
+
+void CopilotClient::handleCompletions(const Completions &result,
+                                      const RunningRequest &request,
+                                      TextEditorWidget *editor)
+{
+    qCDebug(copilotClientLog) << "Received" << result.completions.size() << "completions";
+
+    // The suggestion to be replaced may have been accepted, typed past or
+    // dismissed in the meantime.
+    if (!isStillAt(editor, request)
+        || (request.shown && editor->currentSuggestion() != request.shown)) {
+        qCDebug(copilotClientLog) << "Dropping completions: the editor has moved on";
+        return;
+    }
+
+    QList<TextSuggestion::Data> suggestions = toSuggestions(result, editor->document());
+    if (suggestions.isEmpty())
+        return;
+
+    int current = 0;
+    auto shown = request.shown ? dynamic_cast<CyclicSuggestion *>(editor->currentSuggestion())
+                               : nullptr;
+    if (shown) {
+        // Keep what is on screen first and add the others.
+        QList<TextSuggestion::Data> merged = shown->suggestions();
+        const int shownIndex = shown->currentSuggestion();
+        if (shownIndex > 0)
+            merged.move(shownIndex, 0);
+        for (TextSuggestion::Data &suggestion : merged)
+            suggestion.position = suggestions.constFirst().position;
+        for (const TextSuggestion::Data &suggestion : std::as_const(suggestions)) {
+            if (indexOfText(merged, suggestion.text) < 0)
+                merged.append(suggestion);
+        }
+        suggestions = merged;
+        if (request.kind == RequestKind::NextAlternative)
+            current = suggestions.size() > 1 ? 1 : 0;
+        else if (request.kind == RequestKind::PreviousAlternative)
+            current = suggestions.size() - 1;
+    }
+    showSuggestions(editor, suggestions, current);
+}
+
+void CopilotClient::cycleSuggestion(TextEditorWidget *editor, Direction direction)
+{
+    discardConsumedSuggestion(editor);
+    auto suggestion = dynamic_cast<CyclicSuggestion *>(editor->currentSuggestion());
+    if (!suggestion)
+        return;
+    const QList<TextSuggestion::Data> suggestions = suggestion->suggestions();
+    if (suggestions.size() < 2) {
+        requestCompletions(editor,
+                           direction == Next ? RequestKind::NextAlternative
+                                             : RequestKind::PreviousAlternative);
+        return;
+    }
+    const int step = direction == Next ? 1 : -1;
+    const int count = suggestions.size();
+    showSuggestions(editor, suggestions, (suggestion->currentSuggestion() + step + count) % count);
 }
 
 void CopilotClient::cancelRunningRequest(TextEditorWidget *editor)
@@ -496,16 +587,32 @@ void CopilotClient::cancelRunningRequest(TextEditorWidget *editor)
     const auto it = m_runningRequests.constFind(editor);
     if (it == m_runningRequests.constEnd())
         return;
-    const int requestId = it.value();
+    const int requestId = it->id;
     m_runningRequests.erase(it);
     sendCancel(requestId);
+}
+
+void CopilotClient::requestListModels(const ModelsHandler &callback)
+{
+    sendRequest("listModels", {}, [callback](const Utils::Result<QJsonObject> &result, int) {
+        if (!result) {
+            qCDebug(copilotClientLog) << result.error();
+            return;
+        }
+        QList<std::pair<QString, QString>> models;
+        for (const QJsonValue &value : result->value("models").toArray()) {
+            const QJsonObject model = value.toObject();
+            models.append({model.value("id").toString(), model.value("name").toString()});
+        }
+        callback(models);
+    });
 }
 
 void CopilotClient::requestCheckStatus(bool localChecksOnly, const StatusHandler &callback)
 {
     sendRequest("checkStatus",
                 {{"localChecksOnly", localChecksOnly}},
-                [callback](const Utils::Result<QJsonObject> &result) {
+                [callback](const Utils::Result<QJsonObject> &result, int) {
                     if (!result) {
                         callback(Utils::ResultError(result.error()));
                         return;
@@ -518,7 +625,7 @@ void CopilotClient::requestSignOut(const StatusHandler &callback)
 {
     sendRequest("signOut",
                 {},
-                [callback](const Utils::Result<QJsonObject> &result) {
+                [callback](const Utils::Result<QJsonObject> &result, int) {
                     if (!result) {
                         callback(Utils::ResultError(result.error()));
                         return;
@@ -532,7 +639,7 @@ void CopilotClient::requestSignInInitiate(
 {
     sendRequest("signInInitiate",
                 {},
-                [callback](const Utils::Result<QJsonObject> &result) {
+                [callback](const Utils::Result<QJsonObject> &result, int) {
                     if (!result) {
                         callback(Utils::ResultError(result.error()));
                         return;
@@ -545,7 +652,7 @@ void CopilotClient::requestSignInConfirm(const QString &userCode, const StatusHa
 {
     sendRequest("signInConfirm",
                 {{"userCode", userCode}},
-                [callback](const Utils::Result<QJsonObject> &result) {
+                [callback](const Utils::Result<QJsonObject> &result, int) {
                     if (!result) {
                         callback(Utils::ResultError(result.error()));
                         return;

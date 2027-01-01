@@ -64,7 +64,7 @@ jobs:
         if (${{github.ref}} MATCHES "tags/v(.*)")
             set(tag_version "${CMAKE_MATCH_1}")
             file(APPEND "$ENV{GITHUB_OUTPUT}" "tag=${tag_version}")
-            file(READ "rust/Cargo.toml" cargo_toml)
+            file(READ "agent/Cargo.toml" cargo_toml)
             string(REGEX MATCH "version = \"([^\"]+)\"" _ "${cargo_toml}")
             if (NOT tag_version STREQUAL CMAKE_MATCH_1)
               message(FATAL_ERROR "Tag v${tag_version} does not match Cargo.toml version ${CMAKE_MATCH_1}")
@@ -87,11 +87,11 @@ jobs:
     - name: Cache Rust build
       uses: Swatinem/rust-cache@v2
       with:
-        workspaces: "rust"
+        workspaces: "agent"
         shared-key: ${{ matrix.config.artifact }}
 
     - name: Test Rust agent
-      run: cargo test --manifest-path rust/Cargo.toml
+      run: cargo test --manifest-path agent/Cargo.toml
 
     - name: Install system libs
       shell: cmake -P {0}

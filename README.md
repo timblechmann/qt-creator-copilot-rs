@@ -128,4 +128,4 @@ debug messages of the categories `qtc.copilotrs.client` (the service) and
 
 The plugin is available under the [GPL-3.0 license with the Qt GPL
 exception](LICENSE); the Rust service is licensed under
-[MIT](rust/LICENSE-MIT).
+[MIT](agent/LICENSE-MIT).

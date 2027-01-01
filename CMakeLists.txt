@@ -22,16 +22,16 @@ if(NOT TARGET QtCreator::Core)
   endif()
 endif()
 
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml" COPILOTRS_CARGO_TOML)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/agent/Cargo.toml" COPILOTRS_CARGO_TOML)
 string(REGEX MATCH "version = \"([^\"]+)\"" _ "${COPILOTRS_CARGO_TOML}")
 set(COPILOTRS_VERSION "${CMAKE_MATCH_1}")
 if(NOT COPILOTRS_VERSION)
-  message(FATAL_ERROR "Could not determine plugin version from rust/Cargo.toml")
+  message(FATAL_ERROR "Could not determine plugin version from agent/Cargo.toml")
 endif()
 
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
 
-set(COPILOT_RUST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/rust")
+set(COPILOT_AGENT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/agent")
 if(DEFINED ENV{CARGO_TARGET_DIR})
   file(TO_CMAKE_PATH "$ENV{CARGO_TARGET_DIR}" COPILOT_RUST_TARGET_DIR)
 else()
@@ -46,7 +46,7 @@ set(COPILOT_AGENT_SRC_BIN "${COPILOT_RUST_TARGET_DIR}/${COPILOT_AGENT_BUILD_TYPE
 set(COPILOT_PLUGIN_DIR "${CMAKE_BINARY_DIR}/${IDE_PLUGIN_PATH}")
 set(COPILOT_AGENT_DST_BIN "${COPILOT_PLUGIN_DIR}/${COPILOT_AGENT_NAME}")
 
-file(GLOB_RECURSE COPILOT_RUST_SOURCES "${COPILOT_RUST_DIR}/src/*.rs")
+file(GLOB_RECURSE COPILOT_AGENT_SOURCES "${COPILOT_AGENT_DIR}/src/*.rs")
 
 set(COPILOT_AGENT_TARGET_TRIPLE "")
 if(DEFINED ENV{COPILOTRS_AGENT_TARGET})
@@ -67,7 +67,7 @@ if(APPLE AND COPILOT_AGENT_TARGET_TRIPLE STREQUAL "" AND CMAKE_OSX_ARCHITECTURES
       set(_arch_bin "${COPILOT_RUST_TARGET_DIR}/${_rust_arch}-apple-darwin/${COPILOT_AGENT_BUILD_TYPE}/${COPILOT_AGENT_NAME}")
       list(APPEND _lipo_cmds
         COMMAND "${CARGO_EXECUTABLE}" build
-                --manifest-path "${COPILOT_RUST_DIR}/Cargo.toml"
+                --manifest-path "${COPILOT_AGENT_DIR}/Cargo.toml"
                 --target-dir "${COPILOT_RUST_TARGET_DIR}"
                 --target "${_rust_arch}-apple-darwin"
                 ${COPILOT_AGENT_CARGO_FLAG})
@@ -82,9 +82,9 @@ if(APPLE AND COPILOT_AGENT_TARGET_TRIPLE STREQUAL "" AND CMAKE_OSX_ARCHITECTURES
       COMMAND lipo -create ${_lipo_arch_bins} -output "${_universal_bin}"
       COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_universal_bin}" "${_lipo_bin}"
       DEPENDS
-        "${COPILOT_RUST_DIR}/Cargo.toml"
-        "${COPILOT_RUST_DIR}/Cargo.lock"
-        ${COPILOT_RUST_SOURCES}
+        "${COPILOT_AGENT_DIR}/Cargo.toml"
+        "${COPILOT_AGENT_DIR}/Cargo.lock"
+        ${COPILOT_AGENT_SOURCES}
       COMMENT "Building CopilotRs Rust agent (qtc-copilotrs-agent, universal)"
       VERBATIM
     )
@@ -104,16 +104,16 @@ if(NOT TARGET qtc_copilotrs_agent)
   add_custom_command(
     OUTPUT "${COPILOT_AGENT_DST_BIN}"
     COMMAND "${CARGO_EXECUTABLE}" build
-            --manifest-path "${COPILOT_RUST_DIR}/Cargo.toml"
+            --manifest-path "${COPILOT_AGENT_DIR}/Cargo.toml"
             --target-dir "${COPILOT_RUST_TARGET_DIR}"
             ${_cargo_target_arg}
             ${COPILOT_AGENT_CARGO_FLAG}
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${COPILOT_PLUGIN_DIR}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_agent_src_bin}" "${COPILOT_AGENT_DST_BIN}"
     DEPENDS
-      "${COPILOT_RUST_DIR}/Cargo.toml"
-      "${COPILOT_RUST_DIR}/Cargo.lock"
-      ${COPILOT_RUST_SOURCES}
+      "${COPILOT_AGENT_DIR}/Cargo.toml"
+      "${COPILOT_AGENT_DIR}/Cargo.lock"
+      ${COPILOT_AGENT_SOURCES}
     COMMENT "Building CopilotRs Rust agent (qtc-copilotrs-agent)"
     VERBATIM
   )

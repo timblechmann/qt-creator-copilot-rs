@@ -4,6 +4,7 @@
 #include "copilotclient.h"
 
 #include "copilotsettings.h"
+#include "nextedits.h"
 
 #include <coreplugin/editormanager/documentmodel.h>
 #include <coreplugin/editormanager/editormanager.h>
@@ -76,6 +77,8 @@ CopilotClient::CopilotClient(const FilePath &agentPath, QObject *parent)
     : QObject(parent)
     , m_agentPath(agentPath)
 {
+    m_nextEdits = new NextEdits(this);
+
     auto openDoc = [this](IDocument *document) {
         if (auto *textDocument = qobject_cast<TextDocument *>(document))
             openDocument(textDocument);
@@ -143,6 +146,7 @@ void CopilotClient::shutdown()
     m_shuttingDown = true;
     m_reachable = false;
 
+    m_nextEdits->clear();
     failPendingRequests("Copilot agent shut down.");
 
     if (m_process && m_process->state() != ProcessState::NotRunning) {
@@ -164,6 +168,7 @@ void CopilotClient::shutdown()
 void CopilotClient::handleProcessDone()
 {
     m_reachable = false;
+    m_nextEdits->clear();
     if (m_shuttingDown) {
         emit finished();
         return;
@@ -348,6 +353,8 @@ void CopilotClient::documentContentsChanged(TextDocument *document, int position
                      {"text", document->plainText()}});
     }
 
+    m_nextEdits->documentEdited(document, position, charsAdded);
+
     if (!settings().autoComplete())
         return;
 
@@ -365,6 +372,7 @@ void CopilotClient::documentContentsChanged(TextDocument *document, int position
 
 void CopilotClient::closeDocument(TextDocument *document)
 {
+    m_nextEdits->documentClosed(document);
     FilePath filePath = m_openedDocuments.take(document);
     if (filePath.isEmpty())
         filePath = document->filePath();
@@ -406,6 +414,8 @@ void CopilotClient::scheduleRequest(TextEditorWidget *editor)
         connect(timer, &QTimer::timeout, this, [this, editor] {
             if (m_scheduledPositions.value(editor, -1) == editor->textCursor().position())
                 requestCompletions(editor, RequestKind::Automatic);
+            // It need not have sent anything.
+            m_nextEdits->completionSettled(editor);
         });
     }
     m_scheduledPositions.insert(editor, editor->textCursor().position());
@@ -431,15 +441,24 @@ void CopilotClient::addCounterpart(QJsonObject &params, const FilePath &filePath
     params.insert("counterpart", object);
 }
 
-// A suggestion which has been accepted or typed completely stays in the editor
-// although there is nothing left of it to show.
-static void discardConsumedSuggestion(TextEditorWidget *editor)
+void discardConsumedSuggestion(TextEditorWidget *editor)
 {
     TextSuggestion *suggestion = editor->currentSuggestion();
     if (suggestion
         && suggestion->replacementDocument()->toPlainText() == editor->textCursor().block().text()) {
         editor->clearSuggestion();
     }
+}
+
+void CopilotClient::requestNextEdit(TextEditorWidget *editor)
+{
+    m_nextEdits->requestNow(editor);
+}
+
+bool CopilotClient::isCompletionPending(TextEditorWidget *editor) const
+{
+    const QTimer *scheduled = m_scheduledRequests.value(editor);
+    return m_runningRequests.contains(editor) || (scheduled && scheduled->isActive());
 }
 
 void CopilotClient::requestCompletions(TextEditorWidget *editor, RequestKind kind)
@@ -492,6 +511,7 @@ void CopilotClient::requestCompletions(TextEditorWidget *editor, RequestKind kin
     if (kind == RequestKind::Automatic)
         request.showAt = m_displayDeadlines.value(editor);
     m_runningRequests.insert(editor, request);
+    m_nextEdits->completionStarted(editor);
 
     sendRequest(
         "getCompletions",
@@ -503,6 +523,7 @@ void CopilotClient::requestCompletions(TextEditorWidget *editor, RequestKind kin
                 return;
             if (!result) {
                 m_runningRequests.remove(editor);
+                m_nextEdits->completionSettled(editor);
                 if (errorCode != cancelledErrorCode)
                     qCWarning(copilotClientLog) << result.error();
                 return;
@@ -529,6 +550,7 @@ void CopilotClient::finishRequest(const Completions &result,
         return;
     }
     handleCompletions(result, m_runningRequests.take(editor), editor);
+    m_nextEdits->completionSettled(editor);
 }
 
 bool CopilotClient::isStillAt(TextEditorWidget *editor, const RunningRequest &request) const
@@ -695,6 +717,7 @@ void CopilotClient::cancelRunningRequest(TextEditorWidget *editor)
     const int requestId = it->id;
     m_runningRequests.erase(it);
     sendCancel(requestId);
+    m_nextEdits->completionSettled(editor);
 }
 
 void CopilotClient::requestListModels(const ModelsHandler &callback)

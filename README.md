@@ -45,6 +45,7 @@ from the project's settings.
 - **Display delay** — how long after your last keystroke an automatically
   requested suggestion appears at the earliest (500 ms by default, 0 to show it
   as soon as it arrives). Suggestions you ask for yourself are not delayed.
+- **Suggest next edits** — off by default, see below.
 - **Use context from other open files** — send content from more files than the
   one you are editing to improve suggestions (on by default): similar parts of
   other open files of the same language, recent edits made to open files, and
@@ -61,6 +62,36 @@ This includes the text around the cursor, the file's path within the project,
 nearby diagnostics, and your recent edits to it. When a suggestion is displayed,
 the one that would follow it may be requested ahead of time (not on the free
 plan).
+
+## Next edit suggestions
+
+With **Suggest next edits** ticked, Copilot predicts the change which follows
+your edits, such as updating the other uses of what you just renamed, including
+rewrites and deletions a few lines around the cursor. The lines to be replaced
+are highlighted, the new ones are previewed below them, and a mark appears in
+the margin.
+
+- **Tab** goes to the edit if the cursor is elsewhere, and applies it if the
+  cursor is on the edited lines. One undo step takes it back.
+- **Esc** dismisses it.
+
+Both keys keep their usual meaning while the edit is scrolled out of view.
+
+A completion at the cursor goes first: no next edit is shown while there is one.
+Requests are made after you edit, or when you move the cursor near a recent
+edit, and only with *Auto request* on (*Request Copilot Suggestion* asks for
+both at any time). With FakeVim, Tab and Esc keep their meaning in command mode.
+
+Each request sends the file you are editing (up to about 1500 tokens around the
+cursor), its path within the project and your recent edits. With *Use context
+from other open files* on, it also sends your recent edits to other open files
+and the code around them. Content exclusion applies as for completions, plain
+text files and files which commonly hold secrets (such as `.env` or private
+keys) are never used as context for other files.
+
+Next edit suggestions need a model the service offers to your account for this.
+They are not available on plans with a limited quota, such as the free plan, as
+the requests would use it up without you asking.
 
 If your organization configures
 [content exclusion](https://docs.github.com/en/copilot/how-tos/configure-content-exclusion),

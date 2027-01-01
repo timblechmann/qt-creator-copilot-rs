@@ -82,6 +82,15 @@ CopilotSettings::CopilotSettings()
     displayDelay.setToolTip(Tr::tr("The minimum time between the last keystroke and the "
                                    "appearance of an automatically requested suggestion."));
 
+    nextEditSuggestions.setDisplayName(Tr::tr("Suggest Next Edits"));
+    nextEditSuggestions.setSettingsKey("CopilotRs.NextEditSuggestions");
+    nextEditSuggestions.setLabelText(Tr::tr("Suggest next edits"));
+    nextEditSuggestions.setDefaultValue(false);
+    nextEditSuggestions.setToolTip(
+        Tr::tr("After you edit a file, preview the change likely to follow nearby, including "
+               "rewrites and deletions. Press Tab to go there and apply it, or Esc to dismiss "
+               "it. This sends additional requests."));
+
     proxy.setDisplayName(Tr::tr("Proxy"));
     proxy.setDisplayStyle(StringAspect::DisplayStyle::LineEditDisplay);
     proxy.setSettingsKey("CopilotRs.Proxy");
@@ -135,6 +144,7 @@ CopilotSettings::CopilotSettings()
     // a change.
     autoComplete.setEnabler(&enableCopilot);
     displayDelay.setEnabler(&autoComplete);
+    nextEditSuggestions.setEnabler(&enableCopilot);
     useOpenFilesContext.setEnabler(&enableCopilot);
     model.setEnabler(&enableCopilot);
     githubEnterpriseUrl.setEnabler(&enableCopilot);
@@ -175,6 +185,7 @@ CopilotSettings::CopilotSettings()
                 enableCopilot, br,
                 autoComplete, br,
                 displayDelay, br,
+                nextEditSuggestions, br,
                 useOpenFilesContext, br,
                 model, br,
                 githubEnterpriseUrl, br,

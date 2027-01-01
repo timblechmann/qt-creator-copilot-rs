@@ -25,6 +25,12 @@ class Process;
 
 namespace CopilotRs::Internal {
 
+class NextEdits;
+
+// A suggestion which has been accepted or typed completely stays in the editor
+// although there is nothing left of it to show.
+void discardConsumedSuggestion(TextEditor::TextEditorWidget *editor);
+
 class CopilotClient final : public QObject
 {
     Q_OBJECT
@@ -49,6 +55,8 @@ public:
     // Fetches alternatives first if there is only one suggestion.
     void cycleSuggestion(TextEditor::TextEditorWidget *editor, Direction direction);
     void cancelRunningRequest(TextEditor::TextEditorWidget *editor);
+    // The change following the user's edits, shown if there is no completion.
+    void requestNextEdit(TextEditor::TextEditorWidget *editor);
 
     using StatusHandler = std::function<void(const Utils::Result<Status> &)>;
     void requestCheckStatus(bool localChecksOnly, const StatusHandler &callback);
@@ -65,6 +73,8 @@ signals:
     void finished();
 
 private:
+    friend class NextEdits;
+
     using RawCallback = std::function<void(const Utils::Result<QJsonObject> &, int errorCode)>;
     struct RunningRequest
     {
@@ -98,6 +108,7 @@ private:
     void showSuggestions(TextEditor::TextEditorWidget *editor,
                          const QList<TextEditor::TextSuggestion::Data> &suggestions,
                          int current);
+    bool isCompletionPending(TextEditor::TextEditorWidget *editor) const;
     void addCounterpart(QJsonObject &params, const Utils::FilePath &filePath);
 
     Utils::FilePath m_agentPath;
@@ -118,6 +129,7 @@ private:
     QHash<TextEditor::TextEditorWidget *, QTimer *> m_scheduledRequests;
     QHash<TextEditor::TextEditorWidget *, int> m_scheduledPositions;
     QHash<TextEditor::TextEditorWidget *, QDeadlineTimer> m_displayDeadlines;
+    NextEdits *m_nextEdits = nullptr;
 };
 
 // The plugin owns the single shared client; the auth widget uses it via these.

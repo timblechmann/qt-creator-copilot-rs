@@ -59,8 +59,10 @@ public:
             "Request Copilot suggestion at the current editor's cursor position."));
         requestAction.addOnTriggered(this, [this] {
             if (auto editor = TextEditor::TextEditorWidget::currentTextEditorWidget()) {
-                if (m_client && m_client->reachable())
+                if (m_client && m_client->reachable()) {
                     m_client->requestCompletions(editor, CopilotClient::RequestKind::Explicit);
+                    m_client->requestNextEdit(editor);
+                }
             }
         });
 

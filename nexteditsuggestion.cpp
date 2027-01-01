@@ -8,6 +8,7 @@
 
 #include <coreplugin/actionmanager/actionmanager.h>
 #include <coreplugin/actionmanager/command.h>
+#include <coreplugin/editormanager/editormanager.h>
 
 #include <texteditor/fontsettings.h>
 #include <texteditor/textdocument.h>
@@ -220,8 +221,17 @@ NextEditSuggestion::NextEditSuggestion(TextEditorWidget *editor,
     , m_revision(revision)
 {
     showPreview();
+    if (!isLineInView(m_jumpLine))
+        m_hintLine = editor->textCursor().blockNumber();
+    updateHint();
     editor->installEventFilter(this);
-    connect(editor, &TextEditorWidget::cursorPositionChanged, this, [this] { updateMark(); });
+    connect(editor, &TextEditorWidget::cursorPositionChanged, this, [this] {
+        updateMark();
+        updateHint();
+    });
+    connect(editor->verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
+        updateHint();
+    });
 }
 
 NextEditSuggestion::~NextEditSuggestion()
@@ -301,18 +311,26 @@ void NextEditSuggestion::showPreview()
         m_jumpColumn = start > 0 ? document->findBlockByNumber(m_jumpLine).text().size() : 0;
     }
 
-    m_mark = std::make_unique<TextMark>(m_editor->textDocument(),
-                                        (end > start ? start : qMax(0, start - 1)) + 1,
-                                        TextMarkCategory{Tr::tr("Copilot Next Edit"),
-                                                         MARK_CATEGORY_ID});
-    m_mark->setIcon(COPILOT_ICON.icon());
-    // Not one of the colors marking diagnostics, which are sent along with requests.
-    m_mark->setColor(Theme::Bookmarks_TextMarkColor);
+    m_mark = createMark(end > start ? start : qMax(0, start - 1));
     updateMark();
+}
+
+std::unique_ptr<TextMark> NextEditSuggestion::createMark(int line) const
+{
+    auto mark = std::make_unique<TextMark>(m_editor->textDocument(),
+                                           line + 1,
+                                           TextMarkCategory{Tr::tr("Copilot Next Edit"),
+                                                            MARK_CATEGORY_ID});
+    mark->setIcon(COPILOT_ICON.icon());
+    // Not one of the colors marking diagnostics, which are sent along with requests.
+    mark->setColor(Theme::Bookmarks_TextMarkColor);
+    return mark;
 }
 
 void NextEditSuggestion::close()
 {
+    m_hintLine = -1;
+    m_hint.reset();
     m_mark.reset();
     m_embedded.reset();
     if (m_editor)
@@ -326,6 +344,29 @@ bool NextEditSuggestion::isCursorAtEdit() const
     const int first = m_edit.endLine > m_edit.startLine ? m_edit.startLine : m_edit.startLine - 1;
     const int last = m_edit.endLine > m_edit.startLine ? m_edit.endLine - 1 : m_edit.startLine;
     return line >= first && line <= last;
+}
+
+bool NextEditSuggestion::isLineInView(int line) const
+{
+    return line >= m_editor->firstVisibleBlockNumber()
+           && line <= m_editor->lastVisibleBlockNumber();
+}
+
+void NextEditSuggestion::updateHint()
+{
+    if (!m_mark || !m_editor)
+        return;
+    if (m_editor->textCursor().blockNumber() != m_hintLine)
+        m_hintLine = -1;
+    if (m_hintLine < 0 || isLineInView(m_jumpLine)) {
+        m_hint.reset();
+    } else if (!m_hint) {
+        m_hint = createMark(m_hintLine);
+        m_hint->setLineAnnotation(
+            Tr::tr("Next edit in line %1: press Tab to go there, Esc to dismiss")
+                .arg(m_jumpLine + 1));
+        m_hint->updateMarker();
+    }
 }
 
 void NextEditSuggestion::updateMark()
@@ -361,10 +402,8 @@ bool NextEditSuggestion::takesKey(const QKeyEvent *event) const
         return false;
     }
     // Do not act on what cannot be seen.
-    if (m_jumpLine < m_editor->firstVisibleBlockNumber()
-        || m_jumpLine > m_editor->lastVisibleBlockNumber()) {
+    if (!isLineInView(m_jumpLine) && !(m_hint && isLineInView(m_hintLine)))
         return false;
-    }
     bool snippetMode = false;
     m_editor->inSnippetMode(&snippetMode);
     const MultiTextCursor cursor = m_editor->multiTextCursor();
@@ -394,7 +433,7 @@ bool NextEditSuggestion::eventFilter(QObject *watched, QEvent *event)
         emit dismissed();
         return !passOn;
     }
-    if (isCursorAtEdit())
+    if (isCursorAtEdit() && isLineInView(m_jumpLine))
         apply();
     else
         jumpToEdit();
@@ -403,6 +442,7 @@ bool NextEditSuggestion::eventFilter(QObject *watched, QEvent *event)
 
 void NextEditSuggestion::jumpToEdit()
 {
+    Core::EditorManager::addCurrentPositionToNavigationHistory();
     m_editor->gotoLine(m_jumpLine + 1, m_jumpColumn);
 }
 

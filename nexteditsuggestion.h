@@ -21,7 +21,8 @@ struct NextEdit
     QStringList lines;
 };
 
-// Previews a next edit in an editor and takes Tab and Esc while doing so.
+// Previews a next edit in an editor and takes Tab and Esc while doing so. If the
+// edit is out of view, a hint at the cursor's line says so.
 class NextEditSuggestion final : public QObject
 {
     Q_OBJECT
@@ -45,6 +46,9 @@ signals:
 private:
     bool takesKey(const QKeyEvent *event) const;
     bool isCursorAtEdit() const;
+    bool isLineInView(int line) const;
+    std::unique_ptr<TextEditor::TextMark> createMark(int line) const;
+    void updateHint();
     void showPreview();
     void updateMark();
     void jumpToEdit();
@@ -54,6 +58,9 @@ private:
     const NextEdit m_edit;
     const int m_revision;
     std::unique_ptr<TextEditor::TextMark> m_mark;
+    std::unique_ptr<TextEditor::TextMark> m_hint;
+    // The cursor's line when the edit was shown out of view, -1 once it is left.
+    int m_hintLine = -1;
     std::unique_ptr<TextEditor::EmbeddedWidgetInterface> m_embedded;
     // Where Tab jumps to.
     int m_jumpLine = 0;

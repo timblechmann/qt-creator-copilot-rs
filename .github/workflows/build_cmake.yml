@@ -140,6 +140,8 @@ jobs:
 
     - name: Download Qt
       id: qt
+      # PowerShell splits arguments like -DQT_VERSION=6.12.1 at the dots.
+      shell: bash
       run: cmake -DQT_VERSION=${{ matrix.qtc.qt }} -DPLATFORM=${{ matrix.config.platform }} -DQT_ROOT=qt6 -P scripts/download_qt.cmake
 
     # Finds releases, release candidates and snapshots of pre-releases.

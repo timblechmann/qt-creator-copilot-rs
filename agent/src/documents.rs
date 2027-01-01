@@ -105,13 +105,9 @@ pub fn utf16_pos_to_byte_offset(text: &str, line: u32, utf16_col: u32) -> Option
             return None;
         }
         let rest = &text[i..];
-        if let Some(idx) = rest.find('\n') {
-            i += idx + 1;
-            cur_line += 1;
-            line_start = i;
-        } else {
-            return None;
-        }
+        i += rest.find('\n')? + 1;
+        cur_line += 1;
+        line_start = i;
     }
     // End of target line (excluding \r\n / \n / \r)
     let rest = &text[line_start..];

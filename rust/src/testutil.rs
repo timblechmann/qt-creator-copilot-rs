@@ -6,6 +6,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 pub struct Conn {
+    pub method: String,
     pub path: String,
     head: String,
     pub body: String,
@@ -128,7 +129,8 @@ async fn read_request(mut socket: TcpStream) -> Option<Conn> {
                 let body = String::from_utf8_lossy(&data[end + 4..end + 4 + length]).into_owned();
                 let mut first = head.split_whitespace();
                 return Some(Conn {
-                    path: first.nth(1)?.to_string(),
+                    method: first.next()?.to_string(),
+                    path: first.next()?.to_string(),
                     head,
                     body,
                     socket,
@@ -154,6 +156,21 @@ impl TempDir {
 
     pub fn path(&self) -> &std::path::Path {
         &self.0
+    }
+
+    pub fn git(&self, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.0)
+            .args(["-c", "user.name=t", "-c", "user.email=t@localhost"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
     }
 }
 

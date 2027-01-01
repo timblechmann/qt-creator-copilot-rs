@@ -42,6 +42,11 @@ from the project's settings.
 - **Auto request** — request a suggestion automatically 100 ms after you stop
   typing (on by default). When off, trigger one manually with
   *Request Copilot Suggestion*.
+- **Use context from other open files** — send content from more files than the
+  one you are editing to improve suggestions (on by default): similar parts of
+  other open files of the same language, recent edits made to open files, and
+  the header or source file belonging to the current one, even if it is not
+  open. Only files for which Copilot is enabled are used.
 - **Model** — the completion model to use; *Automatic* takes the service's
   default.
 - **GitHub Enterprise URL** — for GitHub Enterprise Server instances.
@@ -49,8 +54,16 @@ from the project's settings.
   and whether to accept certificates the proxy presents.
 
 Your code context is sent to GitHub's Copilot service to produce suggestions.
-When a suggestion is displayed, the one that would follow it may be requested
-ahead of time (not on the free plan).
+This includes the text around the cursor, the file's path within the project,
+nearby diagnostics, and your recent edits to it. When a suggestion is displayed,
+the one that would follow it may be requested ahead of time (not on the free
+plan).
+
+If your organization configures
+[content exclusion](https://docs.github.com/en/copilot/how-tos/configure-content-exclusion),
+excluded files are neither completed nor sent as context. Nothing is sent when
+the rules cannot be determined. Determining them needs `git` for files in a
+repository.
 Sign out any time from the settings page; this removes your stored sign-in.
 
 ## License

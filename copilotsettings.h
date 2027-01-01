@@ -16,6 +16,7 @@ public:
 
     Utils::BoolAspect autoComplete{this};
     Utils::BoolAspect enableCopilot{this};
+    Utils::BoolAspect useOpenFilesContext{this};
     Utils::StringSelectionAspect model{this};
 
     Utils::StringAspect proxy{this};

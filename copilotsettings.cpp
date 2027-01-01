@@ -95,6 +95,14 @@ CopilotSettings::CopilotSettings()
     githubEnterpriseUrl.setDefaultValue("");
     githubEnterpriseUrl.setToolTip(Tr::tr("The URL of your GitHub Enterprise server."));
 
+    useOpenFilesContext.setDisplayName(Tr::tr("Use Context from Other Open Files"));
+    useOpenFilesContext.setSettingsKey("CopilotRs.UseOpenFilesContext");
+    useOpenFilesContext.setLabelText(Tr::tr("Use context from other open files"));
+    useOpenFilesContext.setDefaultValue(true);
+    useOpenFilesContext.setToolTip(
+        Tr::tr("Send parts of other open files, of recent edits made to them, and of the "
+               "corresponding header or source file along with requests to improve suggestions."));
+
     model.setDisplayName(Tr::tr("Model"));
     model.setSettingsKey("CopilotRs.Model");
     model.setLabelText(Tr::tr("Model:"));
@@ -117,6 +125,7 @@ CopilotSettings::CopilotSettings()
     // TODO: As a workaround we set the enabler after reading the settings, as that does not signal
     // a change.
     autoComplete.setEnabler(&enableCopilot);
+    useOpenFilesContext.setEnabler(&enableCopilot);
     model.setEnabler(&enableCopilot);
     githubEnterpriseUrl.setEnabler(&enableCopilot);
 
@@ -155,6 +164,7 @@ CopilotSettings::CopilotSettings()
                 new AuthWidget, br,
                 enableCopilot, br,
                 autoComplete, br,
+                useOpenFilesContext, br,
                 model, br,
                 githubEnterpriseUrl, br,
                 hr, br,

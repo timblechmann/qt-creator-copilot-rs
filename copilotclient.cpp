@@ -3,7 +3,6 @@
 
 #include "copilotclient.h"
 
-#include "copilotcontext.h"
 #include "copilotsettings.h"
 
 #include <coreplugin/editormanager/documentmodel.h>
@@ -23,6 +22,7 @@
 #include <utils/qtcprocess.h>
 
 #include <QGuiApplication>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QLoggingCategory>
 #include <QPointer>
@@ -279,7 +279,8 @@ void CopilotClient::applyConfiguration()
                  {"editorName", qApp->applicationName()},
                  {"editorVersion", qApp->applicationVersion()},
                  {"pluginVersion", qApp->applicationVersion()},
-                 {"model", settings().model()}});
+                 {"model", settings().model()},
+                 {"useOpenFileContext", settings().useOpenFilesContext()}});
 }
 
 void CopilotClient::openDocument(TextDocument *document)
@@ -293,10 +294,12 @@ void CopilotClient::openDocument(TextDocument *document)
     sendRequest("documentOpen",
                 {{"uri", uriForFile(filePath)},
                  {"languageId", languageIdFor(document)},
+                 {"relativePath", relativePathFor(filePath)},
                  {"version", version},
                  {"text", document->plainText()}});
     if (m_process && m_process->state() != ProcessState::NotRunning)
         m_openedDocuments.insert(document, filePath);
+    m_counterparts.invalidate();
 
     // Qt::UniqueConnection does not support functor connections, so
     // disconnect any previous handler for this document first. openDocument()
@@ -311,6 +314,15 @@ void CopilotClient::openDocument(TextDocument *document)
     connect(document, &QObject::destroyed, this, [this, document] {
         m_openedDocuments.remove(document);
     });
+}
+
+void CopilotClient::closeDisabledDocuments()
+{
+    const QList<TextDocument *> documents = m_openedDocuments.keys();
+    for (TextDocument *document : documents) {
+        if (!isCopilotEnabled(ProjectManager::projectForFile(document->filePath())))
+            closeDocument(document);
+    }
 }
 
 void CopilotClient::documentContentsChanged(TextDocument *document, int position, int charsAdded)
@@ -395,6 +407,23 @@ void CopilotClient::scheduleRequest(TextEditorWidget *editor)
     timer->start(requestDelayMs);
 }
 
+void CopilotClient::addCounterpart(QJsonObject &params, const FilePath &filePath)
+{
+    if (!settings().useOpenFilesContext())
+        return;
+    const FilePath counterpart = m_counterparts.counterpart(filePath);
+    if (counterpart.isEmpty()
+        || !isCopilotEnabled(ProjectManager::projectForFile(counterpart))) {
+        return;
+    }
+    QJsonObject object{{"uri", uriForFile(counterpart)},
+                       {"relativePath", relativePathFor(counterpart)}};
+    // The agent has the text of open documents already.
+    if (!m_openedDocuments.values().contains(counterpart))
+        object.insert("text", m_counterparts.contents(counterpart));
+    params.insert("counterpart", object);
+}
+
 // A suggestion which has been accepted or typed completely stays in the editor
 // although there is nothing left of it to show.
 static void discardConsumedSuggestion(TextEditorWidget *editor)
@@ -425,6 +454,8 @@ void CopilotClient::requestCompletions(TextEditorWidget *editor, RequestKind kin
 
     cancelRunningRequest(editor);
     watchEditor(editor);
+    // Open documents may be used as context.
+    closeDisabledDocuments();
 
     const FilePath filePath = document->filePath();
     const TextPos position = positionOfCursor(cursor.mainCursor());
@@ -434,12 +465,15 @@ void CopilotClient::requestCompletions(TextEditorWidget *editor, RequestKind kin
                        {"version", m_documentVersions.value(filePath, 0)},
                        {"position", toJson(position)},
                        {"languageId", languageIdFor(document)},
+                       {"relativePath", relativePathFor(filePath)},
                        {"explicit", kind != RequestKind::Automatic},
+                       {"diagnostics", diagnosticsNear(document, position.line)},
                        {"tabSize", 4},
                        {"insertSpaces", true}};
     // The agent only needs the text if it does not have the document.
     if (m_openedDocuments.value(document) != filePath)
         params.insert("text", document->plainText());
+    addCounterpart(params, filePath);
 
     const int requestId = m_nextRequestId;
     RunningRequest request{requestId, kind, position, editor->document()->revision()};

@@ -1,5 +1,5 @@
 use super::*;
-use crate::testutil::{event, MockServer, TempDir};
+use crate::testutil::{event, Conn, MockServer, TempDir};
 
 struct Harness {
     state: Arc<AppState>,
@@ -111,7 +111,7 @@ impl Harness {
         let uri = self.uri(name);
         self.send(
             "documentOpen",
-            json!({"uri": uri, "languageId": "cpp", "version": 1,
+            json!({"uri": uri, "languageId": "cpp", "relativePath": name, "version": 1,
                    "text": text}),
         )
         .await;
@@ -160,6 +160,13 @@ fn texts(response: &Value) -> Vec<&str> {
         .collect()
 }
 
+fn context_of(conn: &Conn) -> String {
+    conn.json()["extra"]["context"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
 #[tokio::test]
 async fn request_parameters() {
     let mut h = Harness::with(json!({}), json!({"model": "m2"})).await;
@@ -181,6 +188,7 @@ async fn request_parameters() {
         assert_eq!(body["temperature"], temperature);
         assert_eq!(body["prompt"], "void f() {\n");
         assert_eq!(body["extra"]["next_indent"], 4);
+        assert_eq!(body["extra"]["context"][0], "Path: a.cpp\n");
         conn.complete(&["    x();\n"]).await;
         assert_eq!(texts(&h.response(id).await), ["    x();"]);
     }
@@ -322,4 +330,127 @@ async fn no_prefetch_with_a_limited_quota() {
     let uuid = response["result"]["completions"][0]["uuid"].clone();
     h.send("suggestionShown", json!({"uuid": uuid})).await;
     assert!(h.state.prefetch.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn context_from_open_files() {
+    let mut h = Harness::new().await;
+    h.open("widget.cpp", "void paintWidget(QPainter *painter);\n")
+        .await;
+    h.open("widget.h", "class Widget;\n").await;
+    h.open("edited.cpp", "int a;\n").await;
+    h.change("edited.cpp", 2, "int abc;\n").await;
+    h.open("main.cpp", "paintWidget(painter").await;
+    let (uri, header) = (h.uri("main.cpp"), h.uri("widget.h"));
+    let params = json!({"uri": uri, "version": 1, "position": {"line": 0, "character": 19},
+        "counterpart": {"uri": header, "relativePath": "widget.h"},
+        "diagnostics": [{"line": 1, "severity": "error", "message": "expected )"}]});
+    let id = h.send("getCompletions", params).await;
+    let conn = h.server.next().await;
+    assert_eq!(conn.json()["prompt"], "paintWidget(painter");
+    let context = context_of(&conn);
+    let order = [
+        "Path: main.cpp",
+        "Consider the following cpp diagnostics from main.cpp:\n1:1 - error: expected )",
+        "Compare this snippet from widget.h:\nclass Widget;",
+        "Compare this snippet from widget.cpp:\nvoid paintWidget",
+        "These are recently edited files.",
+        "File: edited.cpp\n@@ -1,2 +1,2 @@\n+int abc;\n-int a;",
+        "End of recent edits",
+    ];
+    let positions: Vec<usize> = order
+        .iter()
+        .map(|part| {
+            context
+                .find(part)
+                .unwrap_or_else(|| panic!("{part} in {context}"))
+        })
+        .collect();
+    assert!(positions.is_sorted(), "{context}");
+    conn.complete(&[")"]).await;
+    h.response(id).await;
+}
+
+#[tokio::test]
+async fn plaintext_files_are_never_context() {
+    let mut h = Harness::new().await;
+    for name in ["secrets.env", "notes.txt"] {
+        let params = json!({"uri": h.uri(name), "languageId": "plaintext", "version": 1,
+            "text": "paintWidget(painter"});
+        let id = h.send("documentOpen", params).await;
+        h.response(id).await;
+    }
+    let id = h.complete_at("notes.txt", 1, 0, 19).await;
+    let conn = h.server.next().await;
+    assert!(!context_of(&conn).contains("secrets.env"));
+    conn.complete(&[")"]).await;
+    h.response(id).await;
+}
+
+#[tokio::test]
+async fn context_from_open_files_can_be_turned_off() {
+    let mut h = Harness::with(json!({}), json!({"useOpenFileContext": false})).await;
+    h.open("widget.cpp", "void paintWidget(QPainter *painter);\n")
+        .await;
+    h.open("edited.cpp", "int a;\n").await;
+    h.change("edited.cpp", 2, "int abc;\n").await;
+    h.open("main.cpp", "paintWidget(painter").await;
+    let uri = h.uri("main.cpp");
+    let params = json!({"uri": uri, "version": 1, "position": {"line": 0, "character": 19},
+        "counterpart": {"uri": "file:///x.h", "text": "class Secret;"}});
+    let id = h.send("getCompletions", params).await;
+    let conn = h.server.next().await;
+    assert_eq!(context_of(&conn), "Path: main.cpp\n");
+    conn.complete(&[")"]).await;
+    h.response(id).await;
+}
+
+fn exclusion_rules(paths: &[&str]) -> Value {
+    json!([{"rules": [{"paths": paths}]}])
+}
+
+#[tokio::test]
+async fn excluded_files_are_never_sent() {
+    let mut h = Harness::with(json!({"copilotignore_enabled": true}), json!({})).await;
+    h.open("secret.cpp", "void paintWidget(SECRET);\n").await;
+    h.change("secret.cpp", 2, "void paintWidget(SECRET2);\n")
+        .await;
+    h.open("main.cpp", "paintWidget(painter").await;
+    let id = h.complete_at("main.cpp", 1, 0, 19).await;
+    let conn = h.server.next().await;
+    assert!(conn.path.contains("content_exclusion"), "{}", conn.path);
+    conn.ok(exclusion_rules(&["secret.*", "*.h"])).await;
+    let conn = h.server.next().await;
+    assert!(!conn.body.contains("SECRET"), "{}", conn.body);
+    assert!(!conn.body.contains("secret.cpp"), "{}", conn.body);
+    conn.complete(&[")"]).await;
+    assert_eq!(texts(&h.response(id).await), [")"]);
+
+    // The excluded file itself gets nothing, and nothing is asked for.
+    let id = h.complete_at("secret.cpp", 2, 0, 5).await;
+    assert!(texts(&h.local_response(id).await).is_empty());
+    // Neither does a header passed along as counterpart get through.
+    h.change("main.cpp", 2, "paintWidget(x").await;
+    let uri = h.uri("main.cpp");
+    let header = h.uri("main.h");
+    let params = json!({"uri": uri, "version": 2, "position": {"line": 0, "character": 13},
+        "counterpart": {"uri": header, "text": "class Hidden;"}});
+    let id = h.send("getCompletions", params).await;
+    let conn = h.server.next().await;
+    assert!(!conn.body.contains("Hidden"), "{}", conn.body);
+    conn.complete(&[")"]).await;
+    h.response(id).await;
+}
+
+#[tokio::test]
+async fn unknown_rules_fail_closed_and_warn_once() {
+    let mut h = Harness::with(json!({"copilotignore_enabled": true}), json!({})).await;
+    h.open("a.cpp", "int ").await;
+    let id = h.complete_at("a.cpp", 1, 0, 4).await;
+    h.server.next().await.reply("500 Oops", "").await;
+    assert!(texts(&h.response(id).await).is_empty());
+    let id = h.complete_at("a.cpp", 1, 0, 4).await;
+    assert!(texts(&h.local_response(id).await).is_empty());
+    let warnings = h.logs.iter().filter(|(level, _)| level == "warn").count();
+    assert_eq!(warnings, 1, "{:?}", h.logs);
 }

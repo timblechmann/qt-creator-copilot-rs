@@ -1,5 +1,7 @@
+use crate::edits::EditHistory;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 const MAX_PREFIX_BYTES: usize = 8192;
 const MAX_SUFFIX_BYTES: usize = 4096;
@@ -8,31 +10,55 @@ const MAX_SUFFIX_BYTES: usize = 4096;
 pub struct Document {
     pub version: i64,
     pub language_id: String,
+    pub relative_path: String,
     pub text: Arc<str>,
+    /// Higher for more recently used documents.
+    pub used: u64,
 }
 
 #[derive(Debug, Default)]
 pub struct DocumentStore {
     docs: HashMap<String, Document>,
+    sequence: u64,
+    pub edits: EditHistory,
 }
 
 impl DocumentStore {
-    pub fn open(&mut self, uri: String, language_id: String, version: i64, text: String) {
+    pub fn open(
+        &mut self,
+        uri: String,
+        language_id: String,
+        relative_path: String,
+        version: i64,
+        text: String,
+    ) {
+        self.sequence += 1;
         self.docs.insert(
             uri,
             Document {
                 version,
                 language_id,
+                relative_path,
                 text: text.into(),
+                used: self.sequence,
             },
         );
     }
     /// Returns the new text, unless the change was ignored.
-    pub fn change(&mut self, uri: &str, version: i64, text: String) -> Option<Arc<str>> {
+    pub fn change(
+        &mut self,
+        uri: &str,
+        version: i64,
+        text: String,
+        now: Instant,
+    ) -> Option<Arc<str>> {
         let doc = self.docs.get_mut(uri)?;
         if version <= doc.version {
             return None;
         }
+        self.edits.record(uri, &doc.text, &text, now);
+        self.sequence += 1;
+        doc.used = self.sequence;
         doc.version = version;
         doc.text = text.into();
         Some(doc.text.clone())
@@ -40,8 +66,12 @@ impl DocumentStore {
     pub fn get(&self, uri: &str) -> Option<&Document> {
         self.docs.get(uri)
     }
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Document)> {
+        self.docs.iter()
+    }
     pub fn close(&mut self, uri: &str) {
         self.docs.remove(uri);
+        self.edits.remove(uri);
     }
 }
 
@@ -52,11 +82,7 @@ pub fn prompt_window(prefix: &str) -> &str {
 
 /// The part of the text after the cursor which is sent.
 pub fn suffix_window(suffix: &str) -> &str {
-    let mut end = MAX_SUFFIX_BYTES.min(suffix.len());
-    while !suffix.is_char_boundary(end) {
-        end -= 1;
-    }
-    &suffix[..end]
+    crate::context::truncate(suffix, MAX_SUFFIX_BYTES)
 }
 
 fn cap_start(s: &str, max: usize) -> &str {
@@ -143,14 +169,23 @@ mod tests {
     #[test]
     fn store_open_change_close() {
         let mut s = DocumentStore::default();
-        s.open("u".into(), "cpp".into(), 1, "int x;\n".into());
-        assert!(s.change("u", 1, "changed\n".into()).is_none());
+        let now = Instant::now();
+        s.open(
+            "u".into(),
+            "cpp".into(),
+            "a.cpp".into(),
+            1,
+            "int x;\n".into(),
+        );
+        assert!(s.change("u", 1, "changed\n".into(), now).is_none());
         assert_eq!(&*s.get("u").unwrap().text, "int x;\n");
-        assert!(s.change("u", 2, "changed\n".into()).is_some());
+        assert!(s.change("u", 2, "changed\n".into(), now).is_some());
         assert_eq!(&*s.get("u").unwrap().text, "changed\n");
-        assert!(s.change("unknown", 3, "x".into()).is_none());
+        assert_eq!(s.edits.summaries("other", 0).len(), 1);
+        assert!(s.change("unknown", 3, "x".into(), now).is_none());
         s.close("u");
         assert!(s.get("u").is_none());
+        assert!(s.edits.summaries("other", 0).is_empty());
     }
     #[test]
     fn caps_bounded() {

@@ -3,8 +3,22 @@
 
 #include "copilotcontext.h"
 
-#include <texteditor/textdocument.h>
+#include <coreplugin/editormanager/documentmodel.h>
+#include <coreplugin/idocument.h>
 
+#include <projectexplorer/project.h>
+#include <projectexplorer/projectmanager.h>
+
+#include <texteditor/textdocument.h>
+#include <texteditor/textmark.h>
+
+#include <utils/theme/theme.h>
+
+#include <QJsonObject>
+
+#include <algorithm>
+
+using namespace ProjectExplorer;
 using namespace TextEditor;
 using namespace Utils;
 
@@ -84,6 +98,152 @@ QString languageIdFor(const TextDocument *document)
     if (id.isEmpty())
         id = lookup(suffixes, filePath.suffix().toLower());
     return id.isEmpty() ? QString("plaintext") : id;
+}
+
+QString relativePathFor(const FilePath &filePath)
+{
+    if (const Project *project = ProjectManager::projectForFile(filePath)) {
+        const QString relative
+            = filePath.relativeChildPath(project->projectDirectory()).path();
+        if (!relative.isEmpty())
+            return relative;
+    }
+    return filePath.fileName();
+}
+
+static QString severityFor(const TextMark *mark)
+{
+    // Only diagnostics use these colors, other marks like bookmarks or
+    // breakpoints do not.
+    const std::optional<Theme::Color> color = mark->color();
+    if (!color)
+        return {};
+    switch (*color) {
+    case Theme::CodeModel_Error_TextMarkColor:
+    case Theme::ProjectExplorer_TaskError_TextMarkColor:
+        return "error";
+    case Theme::CodeModel_Warning_TextMarkColor:
+    case Theme::ProjectExplorer_TaskWarn_TextMarkColor:
+        return "warning";
+    case Theme::CodeModel_Info_TextMarkColor:
+        return "information";
+    default:
+        return {};
+    }
+}
+
+QJsonArray diagnosticsNear(const TextDocument *document, int cursorLine)
+{
+    constexpr int maxDistance = 50;
+    constexpr int maxCount = 10;
+
+    struct Diagnostic
+    {
+        int distance;
+        int priority;
+        int line;
+        QString severity;
+        QString message;
+    };
+    QList<Diagnostic> diagnostics;
+    for (const TextMark *mark : document->marks()) {
+        const int distance = qAbs(mark->lineNumber() - 1 - cursorLine);
+        const QString severity = severityFor(mark);
+        const QString message = mark->lineAnnotation();
+        if (distance <= maxDistance && !severity.isEmpty() && !message.isEmpty())
+            diagnostics.append(
+                {distance, mark->priority(), mark->lineNumber(), severity, message});
+    }
+    std::stable_sort(diagnostics.begin(), diagnostics.end(), [](const auto &a, const auto &b) {
+        return a.distance != b.distance ? a.distance < b.distance : a.priority > b.priority;
+    });
+
+    QJsonArray result;
+    for (const Diagnostic &d : diagnostics.mid(0, maxCount)) {
+        result.append(
+            QJsonObject{{"line", d.line}, {"severity", d.severity}, {"message", d.message}});
+    }
+    return result;
+}
+
+static QStringList counterpartSuffixes(const QString &suffix)
+{
+    static const QStringList headers{"h", "hpp", "hh", "hxx", "h++"};
+    static const QStringList sources{"cpp", "c", "cc", "cxx", "c++", "m", "mm", "cu"};
+    const QString lower = suffix.toLower();
+    if (headers.contains(lower))
+        return sources;
+    if (sources.contains(lower))
+        return headers;
+    return {};
+}
+
+static int commonPrefixLength(const FilePath &a, const FilePath &b)
+{
+    const QString left = a.path();
+    const QString right = b.path();
+    int length = 0;
+    while (length < left.size() && length < right.size() && left.at(length) == right.at(length))
+        ++length;
+    return length;
+}
+
+static FilePath findCounterpart(const FilePath &filePath)
+{
+    const QStringList suffixList = counterpartSuffixes(filePath.suffix());
+    // Looking around on a remote device would block for too long.
+    if (suffixList.isEmpty() || !filePath.isLocal())
+        return {};
+
+    QStringList names;
+    for (const QString &suffix : suffixList)
+        names.append(filePath.completeBaseName() + '.' + suffix);
+
+    for (const QString &name : std::as_const(names)) {
+        const FilePath sibling = filePath.parentDir().pathAppended(name);
+        if (sibling.exists())
+            return sibling;
+    }
+
+    FilePath best;
+    const auto consider = [&](const FilePath &candidate) {
+        if (names.contains(candidate.fileName())
+            && (best.isEmpty()
+                || commonPrefixLength(candidate, filePath)
+                       > commonPrefixLength(best, filePath))) {
+            best = candidate;
+        }
+    };
+    for (const Core::IDocument *document : Core::DocumentModel::openedDocuments())
+        consider(document->filePath());
+    if (best.isEmpty()) {
+        if (const Project *project = ProjectManager::projectForFile(filePath)) {
+            for (const FilePath &file : project->files(Project::SourceFiles))
+                consider(file);
+        }
+    }
+    return best;
+}
+
+FilePath CounterpartFinder::counterpart(const FilePath &filePath)
+{
+    auto it = m_counterparts.constFind(filePath);
+    if (it == m_counterparts.constEnd())
+        it = m_counterparts.insert(filePath, findCounterpart(filePath));
+    return it.value();
+}
+
+QString CounterpartFinder::contents(const FilePath &filePath)
+{
+    constexpr qint64 maxSize = 64 * 1024;
+
+    const QDateTime modified = filePath.lastModified();
+    Contents &cached = m_contents[filePath];
+    if (cached.modified != modified) {
+        const Result<QByteArray> data = filePath.fileContents(maxSize);
+        cached = {modified, data ? QString::fromUtf8(*data) : QString()};
+    }
+    return cached.text;
 }
 
 } // namespace CopilotRs::Internal

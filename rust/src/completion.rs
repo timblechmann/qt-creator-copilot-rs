@@ -164,6 +164,7 @@ pub struct CompletionRequest<'a> {
     pub prompt: &'a str,
     pub suffix: &'a str,
     pub language: &'a str,
+    pub context: &'a [String],
     pub explicit: bool,
     pub speculative: bool,
 }
@@ -179,7 +180,7 @@ impl CompletionRequest<'_> {
         } else {
             self.language
         };
-        serde_json::json!({
+        let mut payload = serde_json::json!({
             "prompt": self.prompt,
             "suffix": self.suffix,
             "max_tokens": 500,
@@ -193,7 +194,11 @@ impl CompletionRequest<'_> {
                 "next_indent": next_indent(self.suffix),
                 "trim_by_indentation": true,
             }
-        })
+        });
+        if !self.context.is_empty() {
+            payload["extra"]["context"] = serde_json::json!(self.context);
+        }
+        payload
     }
 }
 
@@ -332,6 +337,7 @@ mod tests {
             prompt: "a",
             suffix: "",
             language: "python",
+            context: &[],
             explicit: false,
             speculative: false,
         };
@@ -339,6 +345,7 @@ mod tests {
         assert_eq!(payload["n"], 1);
         assert_eq!(payload["temperature"], 0.0);
         assert_eq!(payload["stop"][0], "\ndef ");
+        assert!(payload["extra"].get("context").is_none());
         assert!(payload.get("prompt_tokens").is_none());
         request.explicit = true;
         request.language = "cpp";

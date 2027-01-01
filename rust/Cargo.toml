@@ -8,6 +8,8 @@ homepage = "https://github.com/timblechmann/qt-creator-copilot-rs"
 
 [dependencies]
 directories = "6"
+globset = "0.4"
+regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls-no-provider"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

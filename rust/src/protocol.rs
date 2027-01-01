@@ -94,6 +94,8 @@ pub struct ConfigureParams {
     /// Empty for the service's default.
     #[serde(default)]
     pub model: String,
+    #[serde(default = "default_true")]
+    pub use_open_file_context: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,6 +130,8 @@ pub struct DocumentOpenParams {
     pub uri: String,
     #[serde(default)]
     pub language_id: String,
+    #[serde(default)]
+    pub relative_path: String,
     pub version: i64,
     pub text: String,
 }
@@ -159,9 +163,27 @@ pub struct GetCompletionsParams {
     /// Full document text, used as a fallback if the document is not in the store.
     #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub relative_path: String,
     /// Requested by the user rather than by typing.
     #[serde(default)]
     pub explicit: bool,
+    #[serde(default)]
+    pub diagnostics: Vec<crate::context::Diagnostic>,
+    #[serde(default)]
+    pub counterpart: Option<Counterpart>,
+}
+
+/// The header belonging to a source file, or the other way round.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Counterpart {
+    pub uri: String,
+    #[serde(default)]
+    pub relative_path: String,
+    /// Only sent if the file is not open.
+    #[serde(default)]
+    pub text: String,
 }
 
 #[derive(Debug, Deserialize)]

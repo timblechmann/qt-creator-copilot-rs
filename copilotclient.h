@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "copilotcontext.h"
 #include "copilotrequests.h"
 
 #include <texteditor/texteditor.h>
@@ -80,6 +81,7 @@ private:
     void handleStdoutLine(const QByteArray &line);
     void handleProcessDone();
     void failPendingRequests(const QString &error);
+    void closeDisabledDocuments();
     void documentContentsChanged(TextEditor::TextDocument *document, int position, int charsAdded);
     void watchEditor(TextEditor::TextEditorWidget *editor);
     void handlePartialCompletions(int requestId, const QJsonObject &result);
@@ -90,6 +92,7 @@ private:
     void showSuggestions(TextEditor::TextEditorWidget *editor,
                          const QList<TextEditor::TextSuggestion::Data> &suggestions,
                          int current);
+    void addCounterpart(QJsonObject &params, const Utils::FilePath &filePath);
 
     Utils::FilePath m_agentPath;
     Utils::Process *m_process = nullptr;
@@ -105,6 +108,7 @@ private:
     // Identifiers of the suggestions on screen, by their text.
     QHash<TextEditor::TextEditorWidget *, QHash<QString, QString>> m_suggestionIds;
     QSet<TextEditor::TextEditorWidget *> m_watchedEditors;
+    CounterpartFinder m_counterparts;
     QHash<TextEditor::TextEditorWidget *, QTimer *> m_scheduledRequests;
     QHash<TextEditor::TextEditorWidget *, int> m_scheduledPositions;
 };

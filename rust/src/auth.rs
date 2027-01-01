@@ -77,6 +77,8 @@ struct CopilotTokenResponse {
     #[serde(default)]
     endpoints: Option<Endpoints>,
     #[serde(default)]
+    copilotignore_enabled: Option<bool>,
+    #[serde(default)]
     limited_user_quotas: Option<serde_json::Value>,
 }
 #[derive(Debug, Deserialize)]
@@ -251,6 +253,7 @@ pub async fn exchange_copilot_token(
         expires_at_unix: body.expires_at,
         api_endpoint: api_endpoint.unwrap_or_else(|| DEFAULT_API.to_string()),
         proxy_endpoint: proxy_endpoint.unwrap_or_default(),
+        copilotignore_enabled: body.copilotignore_enabled.unwrap_or(false),
         limited_quota: body.limited_user_quotas.is_some(),
     })
 }
@@ -327,14 +330,14 @@ mod tests {
         assert_eq!(sess.token, "sess");
         assert_eq!(sess.api_endpoint, "https://proxy.example");
         assert!(sess.is_valid(0));
-        assert!(!sess.limited_quota);
+        assert!(!sess.copilotignore_enabled && !sess.limited_quota);
     }
 
     #[tokio::test]
     async fn exchange_reads_account_flags_and_defaults() {
         let base = mock_server(vec![http_json(
             "200 OK",
-            r#"{"token":"s","expires_at":1,"limited_user_quotas":{"chat":1}}"#,
+            r#"{"token":"s","expires_at":1,"copilotignore_enabled":true,"limited_user_quotas":{"chat":1}}"#,
         )])
         .await;
         let client = crate::http::build_client(&crate::http::HttpConfig::default()).unwrap();
@@ -347,6 +350,6 @@ mod tests {
             .unwrap();
         assert_eq!(sess.api_endpoint, "https://api.githubcopilot.com");
         assert!(sess.proxy_endpoint.is_empty());
-        assert!(sess.limited_quota);
+        assert!(sess.copilotignore_enabled && sess.limited_quota);
     }
 }

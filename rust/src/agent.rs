@@ -3,23 +3,29 @@
 use crate::cache::{CacheKey, CompletionCache};
 use crate::completion::{self, CompletionRequest};
 use crate::documents::{self, DocumentStore};
+use crate::exclusion::{Account, Exclusion, FileRef, Verdict};
 use crate::models::{self, ModelCatalog};
 use crate::protocol::*;
-use crate::{auth, http, token};
+use crate::similar::{self, Candidate, TokenCache};
+use crate::{auth, context, http, token};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 type Tx = mpsc::UnboundedSender<String>;
 
 const MAX_SOURCES: usize = 32;
+const MAX_SNIPPETS: usize = 4;
+const MAX_COUNTERPART_BYTES: usize = 6000;
 
 #[derive(Debug, Clone, Default)]
 struct Preferences {
     model: String,
+    use_open_file_context: bool,
 }
 
 /// Everything needed to request completions at one place.
@@ -27,12 +33,15 @@ struct Preferences {
 struct Job {
     uri: String,
     language: String,
+    path: String,
     text: Arc<str>,
     /// Byte offset of the cursor.
     offset: usize,
     position: TextPos,
     explicit: bool,
     speculative: bool,
+    diagnostics: Vec<context::Diagnostic>,
+    counterpart: Option<Counterpart>,
 }
 
 impl Job {
@@ -108,6 +117,9 @@ pub struct AppState {
     cancellations: Mutex<HashMap<i64, CancellationToken>>,
     cache: SyncMutex<CompletionCache>,
     models: ModelCatalog,
+    exclusion: Exclusion,
+    exclusion_warned: AtomicBool,
+    tokens: Arc<SyncMutex<TokenCache>>,
     sources: SyncMutex<VecDeque<Source>>,
     prefetch: SyncMutex<Option<Prefetch>>,
     store: token::TokenStore,
@@ -116,6 +128,23 @@ pub struct AppState {
 
 fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, String> {
     serde_json::from_value(v.clone()).map_err(|e| format!("invalid params: {}", e))
+}
+
+fn file_name(uri: &str) -> &str {
+    uri.rsplit('/').next().unwrap_or(uri)
+}
+
+fn display_path(relative: &str, uri: &str) -> String {
+    if relative.is_empty() {
+        file_name(uri).to_string()
+    } else {
+        relative.to_string()
+    }
+}
+
+/// Whether a document with this language may be quoted elsewhere.
+fn is_code(language: &str) -> bool {
+    !language.is_empty() && language != "plaintext"
 }
 
 fn item(job: &Job, uuid: String, text: String) -> CompletionItem {
@@ -139,13 +168,19 @@ impl AppState {
         Arc::new(Self {
             config: Mutex::new(config),
             client: RwLock::new(client),
-            preferences: SyncMutex::default(),
+            preferences: SyncMutex::new(Preferences {
+                model: String::new(),
+                use_open_file_context: true,
+            }),
             documents: Mutex::default(),
             session: Mutex::new(None),
             pending: Mutex::default(),
             cancellations: Mutex::default(),
             cache: SyncMutex::default(),
             models: ModelCatalog::default(),
+            exclusion: Exclusion::default(),
+            exclusion_warned: AtomicBool::new(false),
+            tokens: Arc::default(),
             sources: SyncMutex::default(),
             prefetch: SyncMutex::default(),
             store,
@@ -195,6 +230,8 @@ impl AppState {
         self.cache.lock().unwrap().clear();
         self.sources.lock().unwrap().clear();
         self.models.clear();
+        self.exclusion.clear();
+        self.exclusion_warned.store(false, Ordering::Relaxed);
     }
 
     async fn ensure_session(&self) -> Result<token::SessionToken, String> {
@@ -219,8 +256,58 @@ impl AppState {
         Ok(sess)
     }
 
+    /// One verdict per file; everything is allowed if the account has no rules.
+    async fn verdicts(&self, session: &token::SessionToken, files: &[FileRef]) -> Vec<Verdict> {
+        if !session.copilotignore_enabled || files.is_empty() {
+            return vec![Verdict::Allowed; files.len()];
+        }
+        let Some(stored) = self.store.load() else {
+            return vec![Verdict::Unknown; files.len()];
+        };
+        let (client, cfg) = self.connection().await;
+        let account = Account {
+            client,
+            cfg,
+            oauth_token: stored.oauth_token,
+        };
+        self.exclusion.check(&account, files).await
+    }
+
+    async fn may_send(&self, session: &token::SessionToken, job: &Job) -> bool {
+        let file = FileRef {
+            uri: job.uri.clone(),
+            content: job.text.clone(),
+        };
+        match self.verdicts(session, &[file]).await.first() {
+            Some(Verdict::Allowed) => {
+                self.exclusion_warned.store(false, Ordering::Relaxed);
+                true
+            }
+            Some(Verdict::Excluded) => {
+                self.log(
+                    "debug",
+                    &format!("{} is excluded by content exclusion", job.path),
+                );
+                false
+            }
+            _ => {
+                if !self.exclusion_warned.swap(true, Ordering::Relaxed) {
+                    self.log(
+                        "warn",
+                        &format!(
+                            "no completions: the content exclusion rules for {} could not be \
+                             determined",
+                            job.path
+                        ),
+                    );
+                }
+                false
+            }
+        }
+    }
+
     async fn job(&self, p: GetCompletionsParams) -> Option<Job> {
-        let (mut text, mut language) = (None, p.language_id);
+        let (mut text, mut language, mut path) = (None, p.language_id, p.relative_path);
         {
             let documents = self.documents.lock().await;
             if let Some(doc) = documents.get(&p.uri) {
@@ -231,6 +318,9 @@ impl AppState {
                 }
                 if language.is_empty() {
                     language = doc.language_id.clone();
+                }
+                if path.is_empty() {
+                    path = doc.relative_path.clone();
                 }
             }
         }
@@ -251,6 +341,7 @@ impl AppState {
         let offset =
             documents::utf16_pos_to_byte_offset(&text, p.position.line, p.position.character)?;
         Some(Job {
+            path: display_path(&path, &p.uri),
             uri: p.uri,
             language,
             text,
@@ -258,7 +349,161 @@ impl AppState {
             position: p.position,
             explicit: p.explicit,
             speculative: false,
+            diagnostics: p.diagnostics,
+            counterpart: p.counterpart,
         })
+    }
+
+    async fn build_context(&self, session: &token::SessionToken, job: &Job) -> Vec<String> {
+        let use_open_files = self.preferences.lock().unwrap().use_open_file_context;
+        let family = similar::language_family(&job.language);
+        let counterpart_uri = job.counterpart.as_ref().map(|c| c.uri.clone());
+
+        // Only take snapshots while the documents are locked.
+        let mut candidates = Vec::new();
+        let mut edits = Vec::new();
+        let mut counterpart = None;
+        let mut open = HashMap::new();
+        {
+            let documents = self.documents.lock().await;
+            for (uri, summary) in documents
+                .edits
+                .summaries(&job.uri, job.position.line as usize)
+            {
+                if uri != job.uri && !use_open_files {
+                    continue;
+                }
+                let Some(doc) = documents.get(&uri) else {
+                    continue;
+                };
+                if !is_code(&doc.language_id) {
+                    continue;
+                }
+                let path = display_path(&doc.relative_path, &uri);
+                open.insert(uri.clone(), doc.text.clone());
+                edits.push((uri, path, summary));
+            }
+            if use_open_files {
+                if let Some(c) = &job.counterpart {
+                    let text: Arc<str> = match documents.get(&c.uri) {
+                        Some(doc) => doc.text.clone(),
+                        None => c.text.as_str().into(),
+                    };
+                    if !text.is_empty() {
+                        counterpart = Some((display_path(&c.relative_path, &c.uri), text));
+                    }
+                }
+                let mut others: Vec<_> = documents
+                    .iter()
+                    .filter(|(uri, doc)| {
+                        **uri != job.uri
+                            && is_code(&doc.language_id)
+                            && Some(*uri) != counterpart_uri.as_ref()
+                            && similar::language_family(&doc.language_id) == family
+                            && doc.text.len() <= similar::MAX_DOCUMENT_BYTES
+                    })
+                    .collect();
+                others.sort_by_key(|(_, doc)| std::cmp::Reverse(doc.used));
+                others.truncate(similar::MAX_DOCUMENTS);
+                for (uri, doc) in others {
+                    open.insert(uri.clone(), doc.text.clone());
+                    candidates.push((
+                        Candidate {
+                            uri: uri.clone(),
+                            version: doc.version,
+                            text: doc.text.clone(),
+                        },
+                        display_path(&doc.relative_path, uri),
+                    ));
+                }
+            }
+        }
+
+        let paths: HashMap<String, String> = candidates
+            .iter()
+            .map(|(c, path)| (c.uri.clone(), path.clone()))
+            .collect();
+        let candidates: Vec<Candidate> = candidates.into_iter().map(|(c, _)| c).collect();
+        let tokens = self.tokens.clone();
+        let prefix = documents::prompt_window(job.prefix()).to_string();
+        let snippets = tokio::task::spawn_blocking(move || {
+            // Ask for spares, as some may turn out to be excluded.
+            let mut cache = tokens.lock().unwrap();
+            similar::similar_snippets(&mut cache, &prefix, &candidates, MAX_SNIPPETS * 2)
+        })
+        .await
+        .unwrap_or_default();
+
+        // Every file whose content is about to be sent.
+        let mut uris: HashSet<String> = snippets.iter().map(|s| s.uri.clone()).collect();
+        uris.extend(edits.iter().map(|(uri, ..)| uri.clone()));
+        uris.remove(&job.uri);
+        let mut files: Vec<FileRef> = uris
+            .into_iter()
+            .filter_map(|uri| {
+                let content = open.get(&uri)?.clone();
+                Some(FileRef { uri, content })
+            })
+            .collect();
+        if let (Some(uri), Some((_, content))) = (&counterpart_uri, &counterpart) {
+            files.push(FileRef {
+                uri: uri.clone(),
+                content: content.clone(),
+            });
+        }
+        let verdicts = self.verdicts(session, &files).await;
+        let mut allowed: HashSet<&str> = files
+            .iter()
+            .zip(verdicts)
+            .filter(|(_, verdict)| *verdict == Verdict::Allowed)
+            .map(|(file, _)| file.uri.as_str())
+            .collect();
+        allowed.insert(&job.uri);
+
+        let mut items = vec![context::Item {
+            priority: 0,
+            text: format!("Path: {}\n", job.path),
+        }];
+        if let Some(text) = context::diagnostics_block(
+            &job.language,
+            &job.path,
+            &job.diagnostics,
+            job.position.line,
+        ) {
+            items.push(context::Item { priority: 1, text });
+        }
+        if let (Some(uri), Some((path, content))) = (&counterpart_uri, &counterpart) {
+            if allowed.contains(uri.as_str()) {
+                let head = context::truncate(content, MAX_COUNTERPART_BYTES);
+                items.push(context::Item {
+                    priority: 2,
+                    text: context::snippet_block(path, head),
+                });
+            }
+        }
+        for snippet in snippets
+            .iter()
+            .filter(|s| allowed.contains(s.uri.as_str()))
+            .take(MAX_SNIPPETS)
+        {
+            items.push(context::Item {
+                priority: 4,
+                text: context::snippet_block(&paths[&snippet.uri], &snippet.text),
+            });
+        }
+        let edits: Vec<(String, String)> = edits
+            .into_iter()
+            .filter(|(uri, ..)| allowed.contains(uri.as_str()))
+            .map(|(_, path, summary)| (path, summary))
+            .collect();
+        if let Some(text) = context::recent_edits_block(&edits) {
+            items.push(context::Item { priority: 3, text });
+        }
+        let budget = context::context_budget(
+            documents::prompt_window(job.prefix()),
+            documents::suffix_window(job.suffix()),
+        );
+        context::fit(items, budget)
     }
 
     /// Requests completions from the service and caches them.
@@ -269,12 +514,14 @@ impl AppState {
         model: &str,
         mut on_choice: impl FnMut(&str),
     ) -> Result<Vec<String>, String> {
+        let context = self.build_context(session, job).await;
         let key = job.key(model);
         let request = CompletionRequest {
             model,
             prompt: &key.prefix,
             suffix: &key.suffix,
             language: &job.language,
+            context: &context,
             explicit: job.explicit,
             speculative: job.speculative,
         };
@@ -349,6 +596,9 @@ impl AppState {
         };
         let job = Arc::new(job);
         let session = self.ensure_session().await?;
+        if !self.may_send(&session, &job).await {
+            return Ok(Vec::new());
+        }
         let (client, cfg) = self.connection().await;
         let preferred = self.preferences.lock().unwrap().model.clone();
         let model = self
@@ -435,8 +685,10 @@ impl AppState {
         let state = self.clone();
         tokio::spawn(async move {
             let work = async {
-                if let Err(e) = state.fetch(&session, &job, &model, |_| {}).await {
-                    state.log("debug", &format!("prefetch failed: {}", e));
+                if state.may_send(&session, &job).await {
+                    if let Err(e) = state.fetch(&session, &job, &model, |_| {}).await {
+                        state.log("debug", &format!("prefetch failed: {}", e));
+                    }
                 }
             };
             tokio::select! {
@@ -498,6 +750,7 @@ async fn dispatch(state: &Arc<AppState>, req: Request) {
                 Ok(client) => {
                     *state.preferences.lock().unwrap() = Preferences {
                         model: params.model,
+                        use_open_file_context: params.use_open_file_context,
                     };
                     *state.config.lock().await = cfg;
                     *state.client.write().await = client;
@@ -508,19 +761,22 @@ async fn dispatch(state: &Arc<AppState>, req: Request) {
         }
         "documentOpen" => {
             let p: DocumentOpenParams = params!();
-            state
-                .documents
-                .lock()
-                .await
-                .open(p.uri, p.language_id, p.version, p.text);
+            state.documents.lock().await.open(
+                p.uri,
+                p.language_id,
+                p.relative_path,
+                p.version,
+                p.text,
+            );
         }
         "documentChange" => {
             let p: DocumentChangeParams = params!();
-            let text = state
-                .documents
-                .lock()
-                .await
-                .change(&p.uri, p.version, p.text);
+            let text =
+                state
+                    .documents
+                    .lock()
+                    .await
+                    .change(&p.uri, p.version, p.text, Instant::now());
             if let Some(text) = text {
                 let mut slot = state.prefetch.lock().unwrap();
                 if slot
@@ -536,6 +792,7 @@ async fn dispatch(state: &Arc<AppState>, req: Request) {
         "documentClose" => {
             let p: DocumentCloseParams = params!();
             state.documents.lock().await.close(&p.uri);
+            state.tokens.lock().unwrap().remove(&p.uri);
         }
         "cancel" => {
             let p: CancelParams = params!();

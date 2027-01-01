@@ -2,10 +2,14 @@ mod agent;
 mod auth;
 mod cache;
 mod completion;
+mod context;
 mod documents;
+mod edits;
+mod exclusion;
 mod http;
 mod models;
 mod protocol;
+mod similar;
 #[cfg(test)]
 mod testutil;
 mod token;

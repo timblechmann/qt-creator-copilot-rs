@@ -774,6 +774,265 @@ fn outcome(h: &Harness) -> String {
     rest.split_once(": ").unwrap().1.to_string()
 }
 
+const COUNTER: &str = "pure_counter.hpp";
+
+/// The header with the counter's member named `member`, used as `used`.
+fn counter(used: &str, member: &str) -> String {
+    format!(
+        "#pragma once\n\nnamespace pure {{\n\nclass Counter {{\npublic:\n    \
+         explicit Counter(int start);\n    int next(){{\n        return {used}++;\n    }}\n\n\
+         private:\n    int {member};\n}};\n"
+    )
+}
+
+/// Renames the member only and requests with the cursor behind its name.
+async fn rename_member(h: &mut Harness, from: &str, to: &str) -> i64 {
+    h.open(COUNTER, &counter(from, from)).await;
+    h.change(COUNTER, 2, &counter(from, to)).await;
+    request(h, COUNTER, 2, 12, 8 + to.len() as u32).await
+}
+
+fn used_in_line_9(name: &str) -> Option<(u64, u64, String)> {
+    Some((8, 9, format!("        return {name}++;\n")))
+}
+
+#[tokio::test]
+async fn a_rename_is_followed_to_a_use_out_of_reach() {
+    for (from, to) in [
+        ("valueCounter", "valueCounter2"),
+        ("valueCounter2", "valueCounter"),
+    ] {
+        let mut h = ready().await;
+        let id = rename_member(&mut h, from, to).await;
+        serve_models(&mut h).await;
+        let conn = chat(&mut h).await;
+        // Around line 9 rather than the cursor.
+        let text = counter(from, to);
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert_eq!(
+            conn.json()["prediction"]["content"],
+            lines[6..14].join("\n")
+        );
+        let prompt = prompt_of(&conn);
+        assert!(
+            prompt.contains(&format!("return {from}<|cursor|>++;")),
+            "{prompt}"
+        );
+        let reply = lines[6..14]
+            .join("\n")
+            .replace(&format!("{from}++"), &format!("{to}++"));
+        stream(conn, &reply, Some("stop")).await;
+        assert_eq!(edit_of(&h.response(id).await), used_in_line_9(to));
+        assert_eq!(
+            outcomes(&h),
+            [format!(
+                "next edit for pure_counter.hpp at line 13: renamed {from} to {to}, \
+                 asking for line 9; edit of lines 9-9"
+            )]
+        );
+        // Neither the same cursor position nor another one asks again.
+        for line in [12, 13, 11] {
+            let id = request(&mut h, COUNTER, 2, line, 0).await;
+            assert_eq!(edit_of(&h.local_response(id).await), used_in_line_9(to));
+        }
+        assert_eq!(
+            outcome(&h),
+            format!("renamed {from} to {to}, line 9 from cache: edit of lines 9-9")
+        );
+    }
+}
+
+#[tokio::test]
+async fn without_a_wanted_edit_of_the_use_the_cursor_is_asked_about() {
+    let mut h = ready().await;
+    let id = rename_member(&mut h, "valueCounter", "valueCounter2").await;
+    serve_both_models(&mut h).await;
+    nothing_to_edit(&mut h).await;
+    nothing_to_edit(&mut h).await;
+    // Two requests, and none for the place of the next edit.
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    assert_eq!(
+        outcome(&h),
+        "renamed valueCounter to valueCounter2, asking for line 9; nothing to change; \
+         asking for the cursor's lines; nothing to change"
+    );
+    let id = request(&mut h, COUNTER, 2, 12, 0).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    assert_eq!(outcome(&h), "from cache: nothing to change");
+    // Elsewhere only the cursor is asked about.
+    let id = request(&mut h, COUNTER, 2, 13, 0).await;
+    nothing_to_edit(&mut h).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    assert_eq!(
+        outcome(&h),
+        "renamed valueCounter to valueCounter2, line 9 from cache: nothing to change; \
+         asking for the cursor's lines; nothing to change"
+    );
+}
+
+#[tokio::test]
+async fn a_dismissed_use_is_not_asked_about_again() {
+    let mut h = ready().await;
+    let id = rename_member(&mut h, "valueCounter", "valueCounter2").await;
+    serve_both_models(&mut h).await;
+    edit_window_of(&mut h, "valueCounter++", "valueCounter2++").await;
+    let response = h.response(id).await;
+    let dismissed = response["result"]["edit"]["id"].clone();
+    h.send("nextEditDismissed", json!({"id": dismissed})).await;
+    let id = request(&mut h, COUNTER, 2, 13, 0).await;
+    nothing_to_edit(&mut h).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    assert_eq!(
+        outcome(&h),
+        "renamed valueCounter to valueCounter2, line 9 from cache: \
+         answer ignored (dismissed); asking for the cursor's lines; nothing to change"
+    );
+    let id = request(&mut h, COUNTER, 2, 13, 1).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    assert_eq!(outcome(&h), "from cache: nothing to change");
+    // With the cursor at the use itself it is the same place.
+    let id = request(&mut h, COUNTER, 2, 8, 0).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    assert_eq!(outcome(&h), "from cache: answer ignored (dismissed)");
+}
+
+#[tokio::test]
+async fn a_rename_is_followed_from_use_to_use() {
+    let text = |names: [&str; 4]| {
+        let mut lines = numbered(100);
+        for (i, name) in names.iter().enumerate() {
+            lines[i * 30] = format!("    f({name});");
+        }
+        lines.join("\n")
+    };
+    let (a, b) = ("old", "fresh");
+    let mut h = ready().await;
+    h.open("main.cpp", &text([a, a, a, a])).await;
+    let mut names = [b, a, a, a];
+    h.change("main.cpp", 2, &text(names)).await;
+    let (mut version, mut line) = (2, 0);
+    for next in 1..4 {
+        let id = request(&mut h, "main.cpp", version, line, 0).await;
+        if next == 1 {
+            serve_both_models(&mut h).await;
+        }
+        edit_window_of(&mut h, "f(old)", "f(fresh)").await;
+        line = next as u32 * 30;
+        assert_eq!(
+            edit_of(&h.response(id).await),
+            Some((line as u64, line as u64 + 1, "    f(fresh);\n".to_string()))
+        );
+        // Applying it.
+        names[next] = b;
+        version += 1;
+        h.change("main.cpp", version, &text(names)).await;
+    }
+    // Nothing has the old name any more.
+    let id = request(&mut h, "main.cpp", version, line, 0).await;
+    nothing_to_edit(&mut h).await;
+    stream(jump_chat(&mut h).await, "nowhere", Some("stop")).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    assert_eq!(
+        outcome(&h),
+        "nothing to change; prediction ignored (not a number)"
+    );
+}
+
+#[tokio::test]
+async fn a_use_in_reach_needs_no_other_request() {
+    let mut h = ready().await;
+    let mut lines = numbered(100);
+    lines[3] = "    f(old);".into();
+    lines[60] = "    f(old);".into();
+    lines[0] = "    int old;".into();
+    h.open("main.cpp", &lines.join("\n")).await;
+    lines[0] = "    int fresh;".into();
+    h.change("main.cpp", 2, &lines.join("\n")).await;
+    let id = request(&mut h, "main.cpp", 2, 0, 0).await;
+    serve_both_models(&mut h).await;
+    let conn = chat(&mut h).await;
+    assert!(prompt_of(&conn).contains("<|cursor|>    int fresh;"));
+    let window = conn.json()["prediction"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    stream(conn, &window, Some("stop")).await;
+    // The model predicting places is used as usual.
+    stream(jump_chat(&mut h).await, "60", Some("stop")).await;
+    edit_window_of(&mut h, "f(old)", "f(fresh)").await;
+    assert_eq!(
+        edit_of(&h.response(id).await),
+        Some((60, 61, "    f(fresh);\n".to_string()))
+    );
+    assert_eq!(
+        outcome(&h),
+        "nothing to change; predicted line 61; edit of lines 61-61"
+    );
+}
+
+#[tokio::test]
+async fn a_rename_sends_only_what_may_be_sent() {
+    let mut h = harness(json!({}), json!({"useOpenFileContext": false})).await;
+    h.open("other.cpp", "void other();\n").await;
+    h.change("other.cpp", 2, "void SECRET();\n").await;
+    let id = rename_member(&mut h, "valueCounter", "valueCounter2").await;
+    serve_models(&mut h).await;
+    let conn = chat(&mut h).await;
+    assert!(!conn.body.contains("SECRET"), "{}", conn.body);
+    assert!(!conn.body.contains("other.cpp"), "{}", conn.body);
+    stream(conn, "", Some("stop")).await;
+    nothing_to_edit(&mut h).await;
+    h.response(id).await;
+
+    // An excluded file is not even looked at.
+    let mut h = excluding().await;
+    let id = rename_member(&mut h, "valueCounter", "valueCounter2").await;
+    let conn = h.server.next().await;
+    assert!(conn.path.contains("content_exclusion"), "{}", conn.path);
+    conn.ok(exclusion_rules(&["*.hpp"])).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    assert_eq!(outcome(&h), "excluded");
+
+    let mut h = harness(
+        json!({"limited_user_quotas": {"completions": 100}}),
+        json!({}),
+    )
+    .await;
+    for line in [13, 9] {
+        let id = rename_member(&mut h, "valueCounter", "valueCounter2").await;
+        assert_eq!(edit_of(&h.local_response(id).await), None);
+        let why = "no next edit suggestions on a plan with a limited quota";
+        assert_eq!(outcome(&h), why);
+        let id = request(&mut h, COUNTER, 2, line - 1, 0).await;
+        assert_eq!(edit_of(&h.local_response(id).await), None);
+        assert_eq!(outcome(&h), why);
+    }
+}
+
+#[tokio::test]
+async fn no_renames_in_prose_or_files_holding_secrets() {
+    for (name, language) in [("notes.txt", "plaintext"), (".env", "shellscript")] {
+        let mut h = ready().await;
+        let text = |value: &str| format!("KEY={value}\n\n\n\n\n\n\n\n\n\nuse hunter\n");
+        let params = json!({"uri": h.uri(name), "languageId": language, "relativePath": name,
+                            "version": 1, "text": text("hunter")});
+        let id = h.send("documentOpen", params).await;
+        h.response(id).await;
+        h.change(name, 2, &text("swordfish")).await;
+        let id = request(&mut h, name, 2, 0, 0).await;
+        serve_models(&mut h).await;
+        let conn = chat(&mut h).await;
+        assert!(prompt_of(&conn).contains("<|cursor|>KEY=swordfish"));
+        stream(conn, "", Some("stop")).await;
+        h.response(id).await;
+        for (_, message) in &h.logs {
+            for word in ["hunter", "swordfish"] {
+                assert!(!message.contains(word), "{message}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_models_offered_are_logged() {
     let mut h = ready().await;

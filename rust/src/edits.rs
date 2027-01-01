@@ -12,6 +12,8 @@ const CONTEXT_LINES: usize = 3;
 const MERGE_WINDOW: Duration = Duration::from_secs(10);
 /// Edits this close to the cursor are visible in the prompt already.
 const CURSOR_DISTANCE: usize = 100;
+/// Edits of the same lines this far apart still belong to one change.
+const PAUSE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct Edit {
@@ -134,6 +136,30 @@ impl Edit {
         }
         (out.len() <= MAX_BYTES).then_some(out)
     }
+}
+
+/// The lines before and after the latest changes to them: by the newest of
+/// `edits`, those of one document, newest first, then by that together with the
+/// one before it, and so on.
+pub fn rewrites<'a>(edits: impl Iterator<Item = &'a Edit>) -> Vec<(&'a [String], &'a [String])> {
+    let mut result: Vec<(&[String], &[String])> = Vec::new();
+    let mut newer: Option<&Edit> = None;
+    for edit in edits {
+        let Some((start, removed, added)) = edit.lines() else {
+            break;
+        };
+        if newer.is_some_and(|newer| {
+            start != newer.start
+                || added != newer.removed
+                || newer.at.duration_since(edit.at) > PAUSE
+        }) {
+            break;
+        }
+        let latest = result.first().map_or(added, |first| first.1);
+        result.push((removed, latest));
+        newer = Some(edit);
+    }
+    result
 }
 
 #[derive(Debug, Default)]

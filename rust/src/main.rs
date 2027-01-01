@@ -11,6 +11,7 @@ mod models;
 mod nes_prompt;
 mod nes_response;
 mod protocol;
+mod rename;
 mod similar;
 #[cfg(test)]
 mod testutil;

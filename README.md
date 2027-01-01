@@ -75,6 +75,10 @@ If there is nothing to change around the cursor, Copilot is asked where in the
 file you are likely to edit next, and for the edit at that place. It is often
 out of view; a hint at the cursor's line then names the line of the edit.
 
+When you rename an identifier and none of the lines around the cursor uses the
+old name, Copilot is first asked about the nearest line which still does, and
+after applying that edit about the next one.
+
 - **Tab** goes to the edit if the cursor is elsewhere, and applies it if the
   cursor is on the edited lines. One undo step takes it back.
 - **Esc** dismisses it.

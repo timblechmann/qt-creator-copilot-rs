@@ -11,6 +11,7 @@ use crate::models::{self, Listed, ModelCatalog};
 use crate::nes_prompt::{self as prompt, RecentFile};
 use crate::nes_response::{self as response, LineEdit, Rejected};
 use crate::protocol::{GetNextEditParams, NextEdit};
+use crate::rename;
 use crate::token::SessionToken;
 use rustc_hash::FxHasher;
 use serde::Deserialize;
@@ -588,12 +589,14 @@ impl AppState {
         p: GetNextEditParams,
         trace: &mut Trace,
     ) -> Result<Option<NextEdit>, String> {
-        let (text, path) = {
+        let (text, path, language) = {
             let documents = self.documents.lock().await;
             match documents.get(&p.uri) {
-                Some(doc) if doc.version == p.version => {
-                    (doc.text.clone(), display_path(&doc.relative_path, &p.uri))
-                }
+                Some(doc) if doc.version == p.version => (
+                    doc.text.clone(),
+                    display_path(&doc.relative_path, &p.uri),
+                    doc.language_id.clone(),
+                ),
                 Some(_) => {
                     trace.add("stale document version");
                     return Ok(None);
@@ -691,11 +694,12 @@ impl AppState {
             })
             .collect();
         let line_start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
+        let cursor = offset - line_start;
         let mut input = prompt::Input {
             path: &path,
             lines: &lines,
             cursor_line,
-            cursor: offset - line_start,
+            cursor,
             recent,
             history,
         };
@@ -715,6 +719,52 @@ impl AppState {
             session,
         };
 
+        // Uses of a renamed identifier which are out of reach of the request
+        // for the cursor are asked about first. Words in prose and in files
+        // holding secrets are no identifiers.
+        let renamed = (is_code(&language) && !prompt::is_sensitive(&p.uri))
+            .then(|| {
+                let own = edits.iter().filter(|e| e.uri == p.uri);
+                rename::next_use(own, &lines, cursor_line, window.clone())
+            })
+            .flatten();
+        if let Some(found) = &renamed {
+            let place = Key {
+                window: prompt::edit_window(lines.len(), found.line),
+                ..key.clone()
+            };
+            let names = format!("renamed {} to {}", found.old, found.new);
+            if let Some((id, edit)) = state.cached(&place, &lines, last_edit.as_ref()) {
+                trace.add(format!(
+                    "{names}, line {} from cache: {}",
+                    found.line + 1,
+                    describe(&edit)
+                ));
+                if let Ok(edit) = edit {
+                    return Ok(Some(next_edit(id, &edit)));
+                }
+            } else {
+                trace.add(format!("{names}, asking for line {}", found.line + 1));
+                input.cursor_line = found.line;
+                input.cursor = found.column;
+                let edit = self.rewrite(&link, model.id(), &input, wanted).await;
+                match edit.map_err(|e| e.message)? {
+                    Rewrite::Done(edit) => {
+                        trace.outcome(&edit);
+                        let id = state.keep(place, &lines, &edit);
+                        if let Ok(edit) = edit {
+                            return Ok(Some(next_edit(id, &edit)));
+                        }
+                    }
+                    Rewrite::TooLarge => trace.add("surroundings too large"),
+                    Rewrite::Truncated => trace.add("answer ignored (truncated)"),
+                }
+                input.cursor_line = cursor_line;
+                input.cursor = cursor;
+            }
+            trace.add("asking for the cursor's lines");
+        }
+
         let edit = self.rewrite(&link, model.id(), &input, wanted).await;
         let mut edit = match edit.map_err(|e| e.message)? {
             Rewrite::Done(edit) => edit,
@@ -728,7 +778,7 @@ impl AppState {
             }
         };
         trace.outcome(&edit);
-        if edit.is_err() {
+        if edit.is_err() && renamed.is_none() {
             match models.iter().find(|m| m.jumps()) {
                 None => trace.add("no model predicting the next place offered"),
                 Some(_) if state.jump_unsupported.load(Ordering::Relaxed) => {

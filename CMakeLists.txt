@@ -9,14 +9,17 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(QtCreator REQUIRED COMPONENTS Core ProjectExplorer TextEditor)
-find_package(Qt6 COMPONENTS Widgets REQUIRED)
+# Also usable via add_subdirectory() from a Qt Creator source build.
+if(NOT TARGET QtCreator::Core)
+  find_package(QtCreator REQUIRED COMPONENTS Core ProjectExplorer TextEditor)
+  find_package(Qt6 COMPONENTS Widgets REQUIRED)
 
-option(WITH_TESTS "Builds with tests" NO)
-if(WITH_TESTS)
-  find_package(Qt6 REQUIRED COMPONENTS Test)
-  set(IMPLICIT_DEPENDS Qt::Test)
-  enable_testing()
+  option(WITH_TESTS "Builds with tests" NO)
+  if(WITH_TESTS)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    set(IMPLICIT_DEPENDS Qt::Test)
+    enable_testing()
+  endif()
 endif()
 
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml" COPILOTRS_CARGO_TOML)
@@ -179,18 +182,21 @@ qtc_add_resources(CopilotRs "images"
     images/copilot@2x.png
 )
 
-get_target_property(QtCreatorCorePath QtCreator::Core LOCATION)
-find_program(QtCreatorExecutable
-  NAMES qtcreator "Qt Creator"
-  PATHS
-    "${QtCreatorCorePath}/../../../bin"
-    "${QtCreatorCorePath}/../../../MacOS"
-  NO_DEFAULT_PATH
-)
-if(QtCreatorExecutable)
-  add_custom_target(RunQtCreator
-    COMMAND "${QtCreatorExecutable}" -pluginpath "$<TARGET_FILE_DIR:CopilotRs>" -tcs
-    DEPENDS CopilotRs qtc_copilotrs_agent
+get_target_property(QtCreatorCoreImported QtCreator::Core IMPORTED)
+if(QtCreatorCoreImported)
+  get_target_property(QtCreatorCorePath QtCreator::Core LOCATION)
+  find_program(QtCreatorExecutable
+    NAMES qtcreator "Qt Creator"
+    PATHS
+      "${QtCreatorCorePath}/../../../bin"
+      "${QtCreatorCorePath}/../../../MacOS"
+    NO_DEFAULT_PATH
   )
-  set_target_properties(RunQtCreator PROPERTIES FOLDER "qtc_runnable")
+  if(QtCreatorExecutable)
+    add_custom_target(RunQtCreator
+      COMMAND "${QtCreatorExecutable}" -pluginpath "$<TARGET_FILE_DIR:CopilotRs>" -tcs
+      DEPENDS CopilotRs qtc_copilotrs_agent
+    )
+    set_target_properties(RunQtCreator PROPERTIES FOLDER "qtc_runnable")
+  endif()
 endif()

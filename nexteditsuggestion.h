@@ -6,7 +6,7 @@
 #include <texteditor/texteditor.h>
 #include <texteditor/textmark.h>
 
-#include <QPointer>
+#include <QtCore/qpointer.h>
 
 #include <memory>
 

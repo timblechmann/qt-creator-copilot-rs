@@ -19,13 +19,16 @@
 
 #include <texteditor/texteditor.h>
 
-#include <QAction>
-#include <QToolButton>
-#include <QPointer>
+#include <QtWidgets/qtoolbutton.h>
+
+#include <QtGui/qaction.h>
+
+#include <QtCore/qpointer.h>
 
 using namespace Utils;
 using namespace Core;
 using namespace ProjectExplorer;
+using namespace Qt::StringLiterals;
 
 namespace CopilotRs::Internal {
 
@@ -37,12 +40,12 @@ static bool copilotEnabled()
 static FilePath copilotAgentPath(ExtensionSystem::IPlugin *plugin)
 {
     if (auto *spec = ExtensionSystem::PluginManager::specForPlugin(plugin)) {
-        const FilePath agent = spec->location().pathAppended("qtc-copilotrs-agent")
-                                   .withExecutableSuffix();
+        const FilePath agent
+            = spec->location().pathAppended(u"qtc-copilotrs-agent"_s).withExecutableSuffix();
         if (agent.isExecutableFile())
             return agent;
     }
-    return Core::ICore::libexecPath("qtc-copilotrs-agent").withExecutableSuffix();
+    return Core::ICore::libexecPath(u"qtc-copilotrs-agent"_s).withExecutableSuffix();
 }
 
 class CopilotRsPlugin final : public ExtensionSystem::IPlugin

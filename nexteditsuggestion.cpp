@@ -18,16 +18,20 @@
 #include <utils/stylehelper.h>
 #include <utils/theme/theme.h>
 
-#include <QAction>
-#include <QApplication>
-#include <QKeyEvent>
-#include <QPainter>
-#include <QScrollBar>
-#include <QTextBlock>
-#include <QTextLayout>
+#include <QtWidgets/qapplication.h>
+#include <QtWidgets/qscrollbar.h>
+
+#include <QtGui/qaction.h>
+#include <QtGui/qevent.h>
+#include <QtGui/qpainter.h>
+#include <QtGui/qtextlayout.h>
+#include <QtGui/qtextobject.h>
+
+#include <algorithm>
 
 using namespace TextEditor;
 using namespace Utils;
+using namespace Qt::StringLiterals;
 
 namespace CopilotRs::Internal {
 
@@ -54,7 +58,7 @@ struct LineChanges
 static void appendRanges(QList<Range> &ranges, const QString &text, int &line, int &column,
                          bool changed)
 {
-    const QStringList parts = text.split('\n');
+    const QStringList parts = text.split(u'\n');
     for (int i = 0; i < parts.size(); ++i) {
         if (i > 0) {
             ++line;
@@ -87,7 +91,7 @@ static void diffChars(const QString &removed, int oldLine, const QString &added,
 static LineChanges diffLines(const QStringList &oldLines, const QStringList &newLines)
 {
     const auto joined = [](const QStringList &lines) {
-        return lines.isEmpty() ? QString() : lines.join('\n') + '\n';
+        return lines.isEmpty() ? QString() : lines.join(u'\n') + u'\n';
     };
     LineChanges changes;
     changes.removedLines.resize(oldLines.size(), false);
@@ -101,8 +105,8 @@ static LineChanges diffLines(const QStringList &oldLines, const QStringList &new
     QString removed;
     QString added;
     const auto flush = [&] {
-        const int removedCount = removed.count('\n');
-        const int addedCount = added.count('\n');
+        const int removedCount = removed.count(u'\n');
+        const int addedCount = added.count(u'\n');
         if (removedCount > 0 && addedCount > 0) {
             diffChars(removed.chopped(1), oldLine - removedCount,
                       added.chopped(1), newLine - addedCount, changes);
@@ -111,7 +115,7 @@ static LineChanges diffLines(const QStringList &oldLines, const QStringList &new
         added.clear();
     };
     for (const Diff &diff : diffs) {
-        const int count = diff.text.count('\n');
+        const int count = diff.text.count(u'\n');
         if (diff.command == Diff::Equal) {
             flush();
             oldLine += count;
@@ -143,7 +147,7 @@ public:
         , m_added(added)
         , m_addedChars(addedChars)
     {
-        setObjectName("CopilotRs.NextEditPreview");
+        setObjectName(u"CopilotRs.NextEditPreview"_s);
         setAttribute(Qt::WA_TransparentForMouseEvents);
         connect(editor->horizontalScrollBar(), &QScrollBar::valueChanged, this, [this] {
             update();
@@ -297,7 +301,7 @@ void NextEditSuggestion::showPreview()
     }
 
     if (end > start) {
-        const int first = qMax(0, changes.removedLines.indexOf(true));
+        const int first = std::max<qsizetype>(0, changes.removedLines.indexOf(true));
         m_jumpLine = start + first;
         m_jumpColumn = oldLines.at(first).size();
         for (const Range &range : std::as_const(changes.removedChars)) {
@@ -307,11 +311,11 @@ void NextEditSuggestion::showPreview()
             }
         }
     } else {
-        m_jumpLine = qMax(0, start - 1);
+        m_jumpLine = std::max(0, start - 1);
         m_jumpColumn = start > 0 ? document->findBlockByNumber(m_jumpLine).text().size() : 0;
     }
 
-    m_mark = createMark(end > start ? start : qMax(0, start - 1));
+    m_mark = createMark(end > start ? start : std::max(0, start - 1));
     updateMark();
 }
 
@@ -456,7 +460,7 @@ void NextEditSuggestion::apply()
     close();
     emit applied();
 
-    const QString text = m_edit.lines.join('\n');
+    const QString text = m_edit.lines.join(u'\n');
     const auto endOf = [document](int line) {
         const QTextBlock block = document->findBlockByNumber(line);
         return block.position() + block.length() - 1;
@@ -481,11 +485,11 @@ void NextEditSuggestion::apply()
         cursor.insertText(text);
     } else if (start < document->blockCount()) {
         cursor.setPosition(document->findBlockByNumber(start).position());
-        cursor.insertText(text + '\n');
+        cursor.insertText(text + u'\n');
         cursor.movePosition(QTextCursor::PreviousCharacter);
     } else {
         cursor.movePosition(QTextCursor::End);
-        cursor.insertText('\n' + text);
+        cursor.insertText(u'\n' + text);
     }
     cursor.endEditBlock();
     m_editor->setTextCursor(cursor);

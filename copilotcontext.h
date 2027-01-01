@@ -5,10 +5,10 @@
 
 #include <utils/filepath.h>
 
-#include <QDateTime>
-#include <QHash>
-#include <QJsonArray>
-#include <QString>
+#include <QtCore/qdatetime.h>
+#include <QtCore/qhash.h>
+#include <QtCore/qjsonarray.h>
+#include <QtCore/qstring.h>
 
 namespace TextEditor { class TextDocument; }
 

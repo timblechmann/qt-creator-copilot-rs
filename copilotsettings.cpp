@@ -20,10 +20,11 @@
 #include <utils/algorithm.h>
 #include <utils/layoutbuilder.h>
 
-#include <QStandardItem>
+#include <QtGui/qstandarditemmodel.h>
 
 using namespace ProjectExplorer;
 using namespace Utils;
+using namespace Qt::StringLiterals;
 
 namespace CopilotRs::Internal {
 
@@ -95,8 +96,7 @@ CopilotSettings::CopilotSettings()
     proxy.setDisplayStyle(StringAspect::DisplayStyle::LineEditDisplay);
     proxy.setSettingsKey("CopilotRs.Proxy");
     proxy.setLabelText(Tr::tr("Proxy:"));
-    proxy.setDefaultValue("");
-    proxy.setPlaceHolderText("http://localhost:3128");
+    proxy.setPlaceHolderText(u"http://localhost:3128"_s);
     proxy.setToolTip(Tr::tr("The proxy server to use for connections."));
 
     proxyRejectUnauthorized.setDisplayName(Tr::tr("Reject Unauthorized"));
@@ -110,7 +110,6 @@ CopilotSettings::CopilotSettings()
     githubEnterpriseUrl.setDisplayStyle(StringAspect::DisplayStyle::LineEditDisplay);
     githubEnterpriseUrl.setSettingsKey("CopilotRs.GithubEnterpriseUrl");
     githubEnterpriseUrl.setLabelText(Tr::tr("GitHub Enterprise URL:"));
-    githubEnterpriseUrl.setDefaultValue("");
     githubEnterpriseUrl.setToolTip(Tr::tr("The URL of your GitHub Enterprise server."));
 
     useOpenFilesContext.setDisplayName(Tr::tr("Use Context from Other Open Files"));
@@ -124,7 +123,6 @@ CopilotSettings::CopilotSettings()
     model.setDisplayName(Tr::tr("Model"));
     model.setSettingsKey("CopilotRs.Model");
     model.setLabelText(Tr::tr("Model:"));
-    model.setDefaultValue("");
     model.setToolTip(Tr::tr("The model producing the suggestions."));
     model.setFillCallback([this](const StringSelectionAspect::ResultCallback &callback) {
         callback(modelItems({}, model.volatileValue()));
@@ -170,7 +168,7 @@ CopilotSettings::CopilotSettings()
                  "ensuring you have the rights to allow %1 access to your code, as well as "
                  "understanding any implications of your use of %1 and suggestions produced "
                  "(like copyright, accuracy, etc.).")
-                       .arg("Copilot")),
+                       .arg(u"Copilot"_s)),
         };
 
         return Column {
@@ -207,7 +205,7 @@ public:
     CopilotSettingsPage()
     {
         setId(Constants::COPILOT_GENERAL_OPTIONS_ID);
-        setDisplayName("Copilot (Rust)");
+        setDisplayName(u"Copilot (Rust)"_s);
         setCategory(Core::Constants::SETTINGS_CATEGORY_AI);
         setSettingsProvider([] { return &settings(); });
     }

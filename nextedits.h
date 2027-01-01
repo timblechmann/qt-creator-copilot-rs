@@ -7,10 +7,11 @@
 
 #include <texteditor/textdocument.h>
 
-#include <QDeadlineTimer>
-#include <QHash>
-#include <QTextCursor>
-#include <QTimer>
+#include <QtGui/qtextcursor.h>
+
+#include <QtCore/qchronotimer.h>
+#include <QtCore/qdeadlinetimer.h>
+#include <QtCore/qhash.h>
 
 #include <optional>
 
@@ -42,11 +43,11 @@ private:
         int revision = 0;
         QDeadlineTimer showAt;
         // Why it is not shown yet, as far as that has been logged.
-        const char *heldBack = nullptr;
+        QString heldBack = {};
     };
     struct Editor
     {
-        QTimer *timer = nullptr;
+        QChronoTimer *timer = nullptr;
         int requestId = 0;
         // Where the latest request was made.
         int requestedRevision = -1;
@@ -67,7 +68,7 @@ private:
     void request(TextEditor::TextEditorWidget *editor);
     void tryShow(TextEditor::TextEditorWidget *editor);
     // Removes the preview and forgets what was requested.
-    void drop(TextEditor::TextEditorWidget *editor, const char *reason);
+    void drop(TextEditor::TextEditorWidget *editor, const QString &reason);
     void forget(TextEditor::TextEditorWidget *editor);
     void removeShown(Editor &state);
 

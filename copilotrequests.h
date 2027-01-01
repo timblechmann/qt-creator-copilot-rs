@@ -3,10 +3,10 @@
 
 #pragma once
 
-#include <QJsonArray>
-#include <QJsonObject>
-#include <QList>
-#include <QString>
+#include <QtCore/qjsonarray.h>
+#include <QtCore/qjsonobject.h>
+#include <QtCore/qlist.h>
+#include <QtCore/qstring.h>
 
 namespace CopilotRs {
 
@@ -50,43 +50,50 @@ struct Completions
 
 inline QJsonObject toJson(const TextPos &pos)
 {
-    return {{"line", pos.line}, {"character", pos.character}};
+    using namespace Qt::StringLiterals;
+    return {{u"line"_s, pos.line}, {u"character"_s, pos.character}};
 }
 
 inline TextPos textPosFromJson(const QJsonObject &obj)
 {
-    return {obj.value("line").toInt(), obj.value("character").toInt()};
+    using namespace Qt::StringLiterals;
+    return {obj.value(u"line"_s).toInt(), obj.value(u"character"_s).toInt()};
 }
 
 inline TextRange textRangeFromJson(const QJsonObject &obj)
 {
-    return {textPosFromJson(obj.value("start").toObject()),
-            textPosFromJson(obj.value("end").toObject())};
+    using namespace Qt::StringLiterals;
+    return {
+        textPosFromJson(obj.value(u"start"_s).toObject()),
+        textPosFromJson(obj.value(u"end"_s).toObject())};
 }
 
 inline Status statusFromJson(const QJsonObject &obj)
 {
-    return {obj.value("status").toString(), obj.value("user").toString()};
+    using namespace Qt::StringLiterals;
+    return {obj.value(u"status"_s).toString(), obj.value(u"user"_s).toString()};
 }
 
 inline SignInInitiateResult signInInitiateFromJson(const QJsonObject &obj)
 {
-    return {obj.value("verificationUri").toString(), obj.value("userCode").toString()};
+    using namespace Qt::StringLiterals;
+    return {obj.value(u"verificationUri"_s).toString(), obj.value(u"userCode"_s).toString()};
 }
 
 inline Completions completionsFromJson(const QJsonObject &obj)
 {
+    using namespace Qt::StringLiterals;
     Completions result;
-    for (const QJsonValue &value : obj.value("completions").toArray()) {
+    for (const QJsonValue &value : obj.value(u"completions"_s).toArray()) {
         const QJsonObject item = value.toObject();
-        if (!item.contains("text") || !item.contains("range") || !item.contains("position"))
+        if (!item.contains(u"text"_s) || !item.contains(u"range"_s) || !item.contains(u"position"_s))
             continue;
         Completion completion;
-        completion.displayText = item.value("displayText").toString();
-        completion.text = item.value("text").toString();
-        completion.uuid = item.value("uuid").toString();
-        completion.position = textPosFromJson(item.value("position").toObject());
-        completion.range = textRangeFromJson(item.value("range").toObject());
+        completion.displayText = item.value(u"displayText"_s).toString();
+        completion.text = item.value(u"text"_s).toString();
+        completion.uuid = item.value(u"uuid"_s).toString();
+        completion.position = textPosFromJson(item.value(u"position"_s).toObject());
+        completion.range = textRangeFromJson(item.value(u"range"_s).toObject());
         result.completions.append(completion);
     }
     return result;

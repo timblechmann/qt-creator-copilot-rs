@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <QCoreApplication>
+#include <QtCore/qcoreapplication.h>
 
 namespace CopilotRs {
 

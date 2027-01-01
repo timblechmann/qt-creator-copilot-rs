@@ -12,12 +12,12 @@
 #include <utils/filepath.h>
 #include <utils/result.h>
 
-#include <QDeadlineTimer>
-#include <QHash>
-#include <QObject>
-#include <QPointer>
-#include <QSet>
-#include <QTimer>
+#include <QtCore/qchronotimer.h>
+#include <QtCore/qdeadlinetimer.h>
+#include <QtCore/qhash.h>
+#include <QtCore/qobject.h>
+#include <QtCore/qpointer.h>
+#include <QtCore/qset.h>
 
 namespace Utils {
 class Process;
@@ -83,7 +83,7 @@ private:
         TextPos position;
         int revision = 0;
         // Expired unless the reply is to be held back.
-        QDeadlineTimer showAt;
+        QDeadlineTimer showAt{};
         // The suggestion on screen which the reply is meant to replace.
         const TextEditor::TextSuggestion *shown = nullptr;
     };
@@ -126,7 +126,7 @@ private:
     QHash<TextEditor::TextEditorWidget *, QHash<QString, QString>> m_suggestionIds;
     QSet<TextEditor::TextEditorWidget *> m_watchedEditors;
     CounterpartFinder m_counterparts;
-    QHash<TextEditor::TextEditorWidget *, QTimer *> m_scheduledRequests;
+    QHash<TextEditor::TextEditorWidget *, QChronoTimer *> m_scheduledRequests;
     QHash<TextEditor::TextEditorWidget *, int> m_scheduledPositions;
     QHash<TextEditor::TextEditorWidget *, QDeadlineTimer> m_displayDeadlines;
     NextEdits *m_nextEdits = nullptr;

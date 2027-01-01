@@ -7,9 +7,9 @@
 
 #include <utils/progressindicator.h>
 
-#include <QLabel>
-#include <QPushButton>
-#include <QWidget>
+#include <QtWidgets/qlabel.h>
+#include <QtWidgets/qpushbutton.h>
+#include <QtWidgets/qwidget.h>
 
 namespace CopilotRs {
 

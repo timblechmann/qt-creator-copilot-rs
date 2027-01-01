@@ -12,11 +12,13 @@
 #include <utils/qtcassert.h>
 #include <utils/stringutils.h>
 
-#include <QDesktopServices>
-#include <QMessageBox>
+#include <QtWidgets/qmessagebox.h>
+
+#include <QtGui/qdesktopservices.h>
 
 using namespace CopilotRs::Internal;
 using namespace Utils;
+using namespace Qt::StringLiterals;
 
 namespace CopilotRs {
 
@@ -121,22 +123,22 @@ void AuthWidget::checkStatus()
 
     QTC_ASSERT(m_client->reachable(), return);
 
-    setState("Checking status ...", {}, true);
+    setState(Tr::tr("Checking status..."), {}, true);
 
     m_client->requestCheckStatus(
         false, guardedCallback(this, [this](const Utils::Result<CopilotRs::Status> &result) {
             if (!result) {
-                setState("Failed to authenticate", result.error(), false);
+                setState(Tr::tr("Failed to authenticate"), result.error(), false);
                 return;
             }
 
             if (result->user.isEmpty()) {
-                setState("Sign in", {}, false);
+                setState(Tr::tr("Sign In"), {}, false);
                 m_status = Status::SignedOut;
                 return;
             }
 
-            setState("Sign out " + result->user, {}, false);
+            setState(Tr::tr("Sign Out %1").arg(result->user), {}, false);
             m_status = Status::SignedIn;
         }));
 }
@@ -150,13 +152,13 @@ void AuthWidget::signIn()
     }
     QTC_ASSERT(m_client->reachable(), return);
 
-    setState("Signing in ...", {}, true);
+    setState(Tr::tr("Signing in..."), {}, true);
 
     m_client->requestSignInInitiate(guardedCallback(
         this, [this](const Utils::Result<CopilotRs::SignInInitiateResult> &result) {
             if (!result) {
                 const QString error = Tr::tr("The sign-in request failed: %1").arg(result.error());
-                setState("Sign in", error, false);
+                setState(Tr::tr("Sign In"), error, false);
                 return;
             }
 
@@ -177,11 +179,11 @@ void AuthWidget::signIn()
                                               Tr::tr("Login Failed"),
                                               Tr::tr("The login request failed: %1")
                                                   .arg(result.error()));
-                        setState("Sign in", result.error(), false);
+                        setState(Tr::tr("Sign In"), result.error(), false);
                         return;
                     }
 
-                    setState("Sign Out " + result->user, {}, false);
+                    setState(Tr::tr("Sign Out %1").arg(result->user), {}, false);
                     m_status = Status::SignedIn;
                 }));
         }));
@@ -196,12 +198,12 @@ void AuthWidget::signOut()
     }
     QTC_ASSERT(m_client->reachable(), return);
 
-    setState("Signing out ...", {}, true);
+    setState(Tr::tr("Signing out..."), {}, true);
 
     m_client->requestSignOut(
         guardedCallback(this, [this](const Utils::Result<CopilotRs::Status> &result) {
             QTC_ASSERT(result, return);
-            QTC_ASSERT(result->status == "NotSignedIn", return);
+            QTC_ASSERT(result->status == u"NotSignedIn"_s, return);
 
             checkStatus();
         }));

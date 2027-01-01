@@ -157,6 +157,15 @@ add_qtc_plugin(CopilotRs
 
 add_dependencies(CopilotRs qtc_copilotrs_agent)
 
+# Conversions which Qt Creator's defaults still allow. QT_NO_CAST_FROM_ASCII
+# cannot be added, as headers of Qt Creator do not compile with it: write
+# u"..."_s for every QString literal.
+target_compile_definitions(CopilotRs PRIVATE
+  QT_NO_CAST_FROM_BYTEARRAY
+  QT_NO_NARROWING_CONVERSIONS_IN_CONNECT
+  QT_NO_URL_CAST_FROM_STRING
+)
+
 if(COPILOTRS_USE_CCACHE)
   set_target_properties(CopilotRs PROPERTIES
     C_COMPILER_LAUNCHER "${COPILOTRS_CCACHE_PROGRAM}"

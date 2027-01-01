@@ -14,78 +14,107 @@
 
 #include <utils/theme/theme.h>
 
-#include <QJsonObject>
-#include <QTextDocumentFragment>
+#include <QtGui/qtextdocumentfragment.h>
+
+#include <QtCore/qjsonobject.h>
 
 #include <algorithm>
+#include <cstdlib>
 
 using namespace ProjectExplorer;
 using namespace TextEditor;
 using namespace Utils;
+using namespace Qt::StringLiterals;
 
 namespace CopilotRs::Internal {
 
 struct Language
 {
-    const char *key;
-    const char *id;
+    QLatin1StringView key;
+    QLatin1StringView id;
 };
 
 static const Language fileNames[] = {
-    {"CMakeLists.txt", "cmake"},
-    {"Dockerfile", "dockerfile"},
-    {"Makefile", "makefile"},
+    {"CMakeLists.txt"_L1, "cmake"_L1},
+    {"Dockerfile"_L1, "dockerfile"_L1},
+    {"Makefile"_L1, "makefile"_L1},
 };
 
 static const Language mimeTypes[] = {
-    {"application/javascript", "javascript"},
-    {"application/json", "json"},
-    {"application/x-shellscript", "shellscript"},
-    {"application/xml", "xml"},
-    {"application/yaml", "yaml"},
-    {"text/css", "css"},
-    {"text/html", "html"},
-    {"text/javascript", "javascript"},
-    {"text/markdown", "markdown"},
-    {"text/rust", "rust"},
-    {"text/vnd.qt.linguist", "xml"},
-    {"text/vnd.trolltech.linguist", "xml"},
-    {"text/x-c++hdr", "cpp"},
-    {"text/x-c++src", "cpp"},
-    {"text/x-chdr", "cpp"},
-    {"text/x-cmake", "cmake"},
-    {"text/x-csrc", "c"},
-    {"text/x-go", "go"},
-    {"text/x-java", "java"},
-    {"text/x-lua", "lua"},
-    {"text/x-makefile", "makefile"},
-    {"text/x-objc++src", "objective-cpp"},
-    {"text/x-objcsrc", "objective-c"},
-    {"text/x-python", "python"},
-    {"text/x-python3", "python"},
-    {"text/x-qml", "qml"},
-    {"text/x-yaml", "yaml"},
+    {"application/javascript"_L1, "javascript"_L1},
+    {"application/json"_L1, "json"_L1},
+    {"application/x-shellscript"_L1, "shellscript"_L1},
+    {"application/xml"_L1, "xml"_L1},
+    {"application/yaml"_L1, "yaml"_L1},
+    {"text/css"_L1, "css"_L1},
+    {"text/html"_L1, "html"_L1},
+    {"text/javascript"_L1, "javascript"_L1},
+    {"text/markdown"_L1, "markdown"_L1},
+    {"text/rust"_L1, "rust"_L1},
+    {"text/vnd.qt.linguist"_L1, "xml"_L1},
+    {"text/vnd.trolltech.linguist"_L1, "xml"_L1},
+    {"text/x-c++hdr"_L1, "cpp"_L1},
+    {"text/x-c++src"_L1, "cpp"_L1},
+    {"text/x-chdr"_L1, "cpp"_L1},
+    {"text/x-cmake"_L1, "cmake"_L1},
+    {"text/x-csrc"_L1, "c"_L1},
+    {"text/x-go"_L1, "go"_L1},
+    {"text/x-java"_L1, "java"_L1},
+    {"text/x-lua"_L1, "lua"_L1},
+    {"text/x-makefile"_L1, "makefile"_L1},
+    {"text/x-objc++src"_L1, "objective-cpp"_L1},
+    {"text/x-objcsrc"_L1, "objective-c"_L1},
+    {"text/x-python"_L1, "python"_L1},
+    {"text/x-python3"_L1, "python"_L1},
+    {"text/x-qml"_L1, "qml"_L1},
+    {"text/x-yaml"_L1, "yaml"_L1},
 };
 
 static const Language suffixes[] = {
-    {"bash", "shellscript"}, {"c", "c"},           {"cc", "cpp"},         {"cmake", "cmake"},
-    {"cpp", "cpp"},          {"cu", "cuda-cpp"},   {"cxx", "cpp"},        {"go", "go"},
-    {"h", "cpp"},            {"hh", "cpp"},        {"hpp", "cpp"},        {"hxx", "cpp"},
-    {"java", "java"},        {"js", "javascript"}, {"json", "json"},      {"jsx", "javascriptreact"},
-    {"m", "objective-c"},    {"md", "markdown"},   {"mjs", "javascript"}, {"mm", "objective-cpp"},
-    {"pri", "qmake"},        {"prf", "qmake"},     {"pro", "qmake"},      {"py", "python"},
+    {"bash"_L1, "shellscript"_L1},
+    {"c"_L1, "c"_L1},
+    {"cc"_L1, "cpp"_L1},
+    {"cmake"_L1, "cmake"_L1},
+    {"cpp"_L1, "cpp"_L1},
+    {"cu"_L1, "cuda-cpp"_L1},
+    {"cxx"_L1, "cpp"_L1},
+    {"go"_L1, "go"_L1},
+    {"h"_L1, "cpp"_L1},
+    {"hh"_L1, "cpp"_L1},
+    {"hpp"_L1, "cpp"_L1},
+    {"hxx"_L1, "cpp"_L1},
+    {"java"_L1, "java"_L1},
+    {"js"_L1, "javascript"_L1},
+    {"json"_L1, "json"_L1},
+    {"jsx"_L1, "javascriptreact"_L1},
+    {"m"_L1, "objective-c"_L1},
+    {"md"_L1, "markdown"_L1},
+    {"mjs"_L1, "javascript"_L1},
+    {"mm"_L1, "objective-cpp"_L1},
+    {"pri"_L1, "qmake"_L1},
+    {"prf"_L1, "qmake"_L1},
+    {"pro"_L1, "qmake"_L1},
+    {"py"_L1, "python"_L1},
     // Qbs files use QML syntax.
-    {"qbs", "qml"},          {"qml", "qml"},       {"qrc", "xml"},        {"rs", "rust"},
-    {"sh", "shellscript"},   {"ts", "typescript"}, {"tsx", "typescriptreact"},
-    {"ui", "xml"},           {"yaml", "yaml"},     {"yml", "yaml"},       {"zsh", "shellscript"},
+    {"qbs"_L1, "qml"_L1},
+    {"qml"_L1, "qml"_L1},
+    {"qrc"_L1, "xml"_L1},
+    {"rs"_L1, "rust"_L1},
+    {"sh"_L1, "shellscript"_L1},
+    {"ts"_L1, "typescript"_L1},
+    {"tsx"_L1, "typescriptreact"_L1},
+    {"ui"_L1, "xml"_L1},
+    {"yaml"_L1, "yaml"_L1},
+    {"yml"_L1, "yaml"_L1},
+    {"zsh"_L1, "shellscript"_L1},
 };
 
 template<int N>
 static QString lookup(const Language (&table)[N], const QString &key)
 {
     for (const Language &language : table) {
-        if (key == QLatin1String(language.key))
-            return QLatin1String(language.id);
+        if (key == language.key)
+            return QString(language.id);
     }
     return {};
 }
@@ -98,7 +127,7 @@ QString languageIdFor(const TextDocument *document)
         id = lookup(mimeTypes, document->mimeType());
     if (id.isEmpty())
         id = lookup(suffixes, filePath.suffix().toLower());
-    return id.isEmpty() ? QString("plaintext") : id;
+    return id.isEmpty() ? u"plaintext"_s : id;
 }
 
 QString relativePathFor(const FilePath &filePath)
@@ -122,18 +151,18 @@ static QString severityFor(const TextMark *mark)
     switch (*color) {
     case Theme::CodeModel_Error_TextMarkColor:
     case Theme::ProjectExplorer_TaskError_TextMarkColor:
-        return "error";
+        return u"error"_s;
     case Theme::CodeModel_Warning_TextMarkColor:
     case Theme::ProjectExplorer_TaskWarn_TextMarkColor:
-        return "warning";
+        return u"warning"_s;
     case Theme::CodeModel_Info_TextMarkColor:
-        return "information";
+        return u"information"_s;
     case Theme::IconsDisabledColor:
         // Outdated by an edit until the code model has caught up, which is the
         // usual state while typing. Only the priority is left of the severity.
         if (mark->priority() == TextMark::HighPriority)
-            return "error";
-        return mark->priority() == TextMark::NormalPriority ? "warning" : "problem";
+            return u"error"_s;
+        return mark->priority() == TextMark::NormalPriority ? u"warning"_s : u"problem"_s;
     default:
         return {};
     }
@@ -151,8 +180,8 @@ static QString messageFor(const TextMark *mark)
     // Build issues have their text in the tool tip only, after a heading. The
     // first line is the message, the others are details with absolute paths.
     const QString toolTip = mark->toolTip();
-    const QString body = toolTip.mid(qMax(0, toolTip.indexOf("<code")));
-    return QTextDocumentFragment::fromHtml(body).toPlainText().section('\n', 0, 0).trimmed();
+    const QString body = toolTip.mid(std::max<qsizetype>(0, toolTip.indexOf(u"<code"_s)));
+    return QTextDocumentFragment::fromHtml(body).toPlainText().section(u'\n', 0, 0).trimmed();
 }
 
 QJsonArray diagnosticsNear(const TextDocument *document, int cursorLine)
@@ -170,7 +199,7 @@ QJsonArray diagnosticsNear(const TextDocument *document, int cursorLine)
     };
     QList<Diagnostic> diagnostics;
     for (const TextMark *mark : document->marks()) {
-        const int distance = qAbs(mark->lineNumber() - 1 - cursorLine);
+        const int distance = std::abs(mark->lineNumber() - 1 - cursorLine);
         const QString severity = severityFor(mark);
         const QString message = messageFor(mark);
         if (distance <= maxDistance && !severity.isEmpty() && !message.isEmpty())
@@ -184,15 +213,16 @@ QJsonArray diagnosticsNear(const TextDocument *document, int cursorLine)
     QJsonArray result;
     for (const Diagnostic &d : diagnostics.mid(0, maxCount)) {
         result.append(
-            QJsonObject{{"line", d.line}, {"severity", d.severity}, {"message", d.message}});
+            QJsonObject{{u"line"_s, d.line}, {u"severity"_s, d.severity}, {u"message"_s, d.message}});
     }
     return result;
 }
 
 static QStringList counterpartSuffixes(const QString &suffix)
 {
-    static const QStringList headers{"h", "hpp", "hh", "hxx", "h++"};
-    static const QStringList sources{"cpp", "c", "cc", "cxx", "c++", "m", "mm", "cu"};
+    static const QStringList headers{u"h"_s, u"hpp"_s, u"hh"_s, u"hxx"_s, u"h++"_s};
+    static const QStringList
+        sources{u"cpp"_s, u"c"_s, u"cc"_s, u"cxx"_s, u"c++"_s, u"m"_s, u"mm"_s, u"cu"_s};
     const QString lower = suffix.toLower();
     if (headers.contains(lower))
         return sources;
@@ -220,7 +250,7 @@ static FilePath findCounterpart(const FilePath &filePath)
 
     QStringList names;
     for (const QString &suffix : suffixList)
-        names.append(filePath.completeBaseName() + '.' + suffix);
+        names.append(filePath.completeBaseName() + u'.' + suffix);
 
     for (const QString &name : std::as_const(names)) {
         const FilePath sibling = filePath.parentDir().pathAppended(name);

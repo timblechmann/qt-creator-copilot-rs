@@ -15,6 +15,7 @@
 #include <utils/theme/theme.h>
 
 #include <QJsonObject>
+#include <QTextDocumentFragment>
 
 #include <algorithm>
 
@@ -127,9 +128,31 @@ static QString severityFor(const TextMark *mark)
         return "warning";
     case Theme::CodeModel_Info_TextMarkColor:
         return "information";
+    case Theme::IconsDisabledColor:
+        // Outdated by an edit until the code model has caught up, which is the
+        // usual state while typing. Only the priority is left of the severity.
+        if (mark->priority() == TextMark::HighPriority)
+            return "error";
+        return mark->priority() == TextMark::NormalPriority ? "warning" : "problem";
     default:
         return {};
     }
+}
+
+static QString messageFor(const TextMark *mark)
+{
+    const QString annotation = mark->lineAnnotation();
+    const std::optional<Theme::Color> color = mark->color();
+    if (!annotation.isEmpty()
+        || (color != Theme::ProjectExplorer_TaskError_TextMarkColor
+            && color != Theme::ProjectExplorer_TaskWarn_TextMarkColor)) {
+        return annotation;
+    }
+    // Build issues have their text in the tool tip only, after a heading. The
+    // first line is the message, the others are details with absolute paths.
+    const QString toolTip = mark->toolTip();
+    const QString body = toolTip.mid(qMax(0, toolTip.indexOf("<code")));
+    return QTextDocumentFragment::fromHtml(body).toPlainText().section('\n', 0, 0).trimmed();
 }
 
 QJsonArray diagnosticsNear(const TextDocument *document, int cursorLine)
@@ -149,7 +172,7 @@ QJsonArray diagnosticsNear(const TextDocument *document, int cursorLine)
     for (const TextMark *mark : document->marks()) {
         const int distance = qAbs(mark->lineNumber() - 1 - cursorLine);
         const QString severity = severityFor(mark);
-        const QString message = mark->lineAnnotation();
+        const QString message = messageFor(mark);
         if (distance <= maxDistance && !severity.isEmpty() && !message.isEmpty())
             diagnostics.append(
                 {distance, mark->priority(), mark->lineNumber(), severity, message});

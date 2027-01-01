@@ -262,6 +262,10 @@ void NextEditSuggestion::showPreview()
         selection.cursor.setPosition(block.position() + range.column + range.length,
                                      QTextCursor::KeepAnchor);
         selection.format.setBackground(charFormat.background());
+        // The color of the syntax highlighting may not stand out from that.
+        selection.format.setForeground(charFormat.hasProperty(QTextFormat::ForegroundBrush)
+                                           ? charFormat.foreground()
+                                           : fontSettings.toTextCharFormat(C_TEXT).foreground());
         selections.append(selection);
     }
     m_editor->setExtraSelections(SELECTION_ID, selections);

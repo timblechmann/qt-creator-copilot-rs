@@ -16,6 +16,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
+mod nes;
+
 type Tx = mpsc::UnboundedSender<String>;
 
 const MAX_SOURCES: usize = 32;
@@ -117,6 +119,7 @@ pub struct AppState {
     cancellations: Mutex<HashMap<i64, CancellationToken>>,
     cache: SyncMutex<CompletionCache>,
     models: ModelCatalog,
+    next_edits: nes::NextEdits,
     exclusion: Exclusion,
     exclusion_warned: AtomicBool,
     tokens: Arc<SyncMutex<TokenCache>>,
@@ -179,6 +182,7 @@ impl AppState {
             cancellations: Mutex::default(),
             cache: SyncMutex::default(),
             models: ModelCatalog::default(),
+            next_edits: nes::NextEdits::default(),
             exclusion: Exclusion::default(),
             exclusion_warned: AtomicBool::new(false),
             tokens: Arc::default(),
@@ -231,6 +235,7 @@ impl AppState {
         self.cache.lock().unwrap().clear();
         self.sources.lock().unwrap().clear();
         self.models.clear();
+        self.next_edits.clear();
         self.exclusion.clear();
         self.exclusion_warned.store(false, Ordering::Relaxed);
     }
@@ -274,10 +279,17 @@ impl AppState {
         self.exclusion.check(&account, files).await
     }
 
-    async fn may_send(&self, session: &token::SessionToken, job: &Job) -> bool {
+    /// Whether content exclusion lets this file be worked on.
+    async fn may_send(
+        &self,
+        session: &token::SessionToken,
+        uri: &str,
+        path: &str,
+        text: &Arc<str>,
+    ) -> bool {
         let file = FileRef {
-            uri: job.uri.clone(),
-            content: job.text.clone(),
+            uri: uri.to_string(),
+            content: text.clone(),
         };
         match self.verdicts(session, &[file]).await.first() {
             Some(Verdict::Allowed) => {
@@ -285,10 +297,7 @@ impl AppState {
                 true
             }
             Some(Verdict::Excluded) => {
-                self.log(
-                    "debug",
-                    &format!("{} is excluded by content exclusion", job.path),
-                );
+                self.log("debug", &format!("{path} is excluded by content exclusion"));
                 false
             }
             _ => {
@@ -298,7 +307,7 @@ impl AppState {
                         &format!(
                             "no completions: the content exclusion rules for {} could not be \
                              determined",
-                            job.path
+                            path
                         ),
                     );
                 }
@@ -602,7 +611,10 @@ impl AppState {
         };
         let job = Arc::new(job);
         let session = self.ensure_session().await?;
-        if !self.may_send(&session, &job).await {
+        if !self
+            .may_send(&session, &job.uri, &job.path, &job.text)
+            .await
+        {
             return Ok(Vec::new());
         }
         let (client, cfg) = self.connection().await;
@@ -691,7 +703,10 @@ impl AppState {
         let state = self.clone();
         tokio::spawn(async move {
             let work = async {
-                if state.may_send(&session, &job).await {
+                if state
+                    .may_send(&session, &job.uri, &job.path, &job.text)
+                    .await
+                {
                     if let Err(e) = state.fetch(&session, &job, &model, |_| {}).await {
                         state.log("debug", &format!("prefetch failed: {}", e));
                     }
@@ -799,6 +814,7 @@ async fn dispatch(state: &Arc<AppState>, req: Request) {
             let p: DocumentCloseParams = params!();
             state.documents.lock().await.close(&p.uri);
             state.tokens.lock().unwrap().remove(&p.uri);
+            state.next_edits.close(&p.uri);
         }
         "cancel" => {
             let p: CancelParams = params!();
@@ -810,8 +826,12 @@ async fn dispatch(state: &Arc<AppState>, req: Request) {
             let p: SuggestionShownParams = params!();
             state.suggestion_shown(&p.uuid).await;
         }
+        "nextEditDismissed" => {
+            let p: NextEditDismissedParams = params!();
+            state.next_edits.dismiss(&p.id);
+        }
         "checkStatus" | "signInInitiate" | "signInConfirm" | "signOut" | "getCompletions"
-        | "listModels" => {
+        | "getNextEdit" | "listModels" => {
             let st = state.clone();
             let method = req.method.clone();
             let params = req.params;
@@ -819,8 +839,14 @@ async fn dispatch(state: &Arc<AppState>, req: Request) {
             // cannot get lost.
             let cancel = CancellationToken::new();
             state.cancellations.lock().await.insert(id, cancel.clone());
+            if method == "getNextEdit" {
+                if let Some(uri) = params.get("uri").and_then(Value::as_str) {
+                    state.next_edits.supersede(uri, cancel.clone());
+                }
+            }
             tokio::spawn(async move {
-                let result = if method == "getCompletions" || method == "listModels" {
+                let abortable = ["getCompletions", "getNextEdit", "listModels"];
+                let result = if abortable.contains(&method.as_str()) {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => Err((ERR_CANCELLED, "cancelled".to_string())),
@@ -970,6 +996,11 @@ async fn handle_async(
             let p: GetCompletionsParams = parse(params).map_err(|e| (ERR_INVALID_PARAMS, e))?;
             let completions = state.completions(id, p).await.map_err(internal)?;
             Ok(json!(CompletionsResult { completions }))
+        }
+        "getNextEdit" => {
+            let p: GetNextEditParams = parse(params).map_err(|e| (ERR_INVALID_PARAMS, e))?;
+            let edit = state.next_edit(p).await.map_err(internal)?;
+            Ok(json!(NextEditResult { edit }))
         }
         "listModels" => {
             let session = state.ensure_session().await.map_err(internal)?;

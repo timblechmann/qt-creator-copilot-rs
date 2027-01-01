@@ -207,6 +207,33 @@ pub struct CompletionsResult {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct GetNextEditParams {
+    pub uri: String,
+    pub version: i64,
+    pub position: TextPos,
+}
+
+/// Replaces the lines `start_line..end_line` with those of `text`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NextEdit {
+    pub id: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NextEditResult {
+    pub edit: Option<NextEdit>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NextEditDismissedParams {
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct CancelParams {
     pub id: i64,
 }

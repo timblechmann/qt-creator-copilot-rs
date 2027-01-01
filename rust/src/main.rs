@@ -8,6 +8,8 @@ mod edits;
 mod exclusion;
 mod http;
 mod models;
+mod nes_prompt;
+mod nes_response;
 mod protocol;
 mod similar;
 #[cfg(test)]

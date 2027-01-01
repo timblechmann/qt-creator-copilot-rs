@@ -473,3 +473,6 @@ async fn unknown_rules_fail_closed_and_warn_once() {
     let warnings = h.logs.iter().filter(|(level, _)| level == "warn").count();
     assert_eq!(warnings, 1, "{:?}", h.logs);
 }
+
+#[path = "nes_tests.rs"]
+mod next_edit;

@@ -27,16 +27,26 @@ struct Chunk {
 struct ChunkChoice {
     #[serde(default)]
     text: String,
+    /// Set instead of `text` by chat completions.
+    #[serde(default)]
+    delta: Option<Delta>,
     #[serde(default)]
     index: Option<usize>,
     #[serde(default)]
     finish_reason: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct Delta {
+    #[serde(default)]
+    content: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct Choice {
     text: String,
     finished: bool,
+    reason: Option<String>,
 }
 
 /// Incremental parser for a streamed completions response. Bytes may be fed in
@@ -98,8 +108,12 @@ impl StreamParser {
                 continue;
             }
             choice.text.push_str(&part.text);
+            if let Some(content) = part.delta.and_then(|d| d.content) {
+                choice.text.push_str(&content);
+            }
             if part.finish_reason.is_some() {
                 choice.finished = true;
+                choice.reason = part.finish_reason;
                 self.newly_finished.push(index);
             }
         }
@@ -123,6 +137,16 @@ impl StreamParser {
     pub fn is_complete(&self) -> bool {
         self.done
             || (self.choices.len() >= self.expected && self.choices.values().all(|c| c.finished))
+    }
+
+    /// The text of the first choice, unless it is cut short.
+    pub fn stopped(mut self) -> Option<String> {
+        let choice = self.choices.remove(&0)?;
+        (choice.reason.as_deref() == Some("stop")).then_some(choice.text)
+    }
+
+    pub fn len(&self) -> usize {
+        self.choices.values().map(|c| c.text.len()).sum()
     }
 
     pub fn take_finished(&mut self) -> Vec<(usize, String)> {
@@ -210,16 +234,19 @@ pub fn choices_for(explicit: bool) -> usize {
     }
 }
 
-pub fn completions_url(session: &SessionToken, model: &str) -> String {
-    // The legacy completions endpoint lives on the proxy host from the token
-    // exchange response; endpoints.api does not serve it.
+/// The proxy host from the token exchange response.
+pub fn proxy_base(session: &SessionToken) -> &str {
     let proxy = session.proxy_endpoint.trim().trim_end_matches('/');
-    let base = if proxy.is_empty() {
+    if proxy.is_empty() {
         DEFAULT_PROXY
     } else {
         proxy
-    };
-    format!("{}/v1/engines/{}/completions", base, model)
+    }
+}
+
+pub fn completions_url(session: &SessionToken, model: &str) -> String {
+    // endpoints.api does not serve the legacy completions endpoint.
+    format!("{}/v1/engines/{}/completions", proxy_base(session), model)
 }
 
 pub struct Streamed {

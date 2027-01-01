@@ -3,6 +3,7 @@
 use crate::http::{editor_plugin_header, editor_version_header, HttpConfig};
 use crate::token::SessionToken;
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
@@ -37,23 +38,58 @@ struct Capabilities {
     kind: String,
 }
 
-struct Entry {
+/// A kind of model the service lists.
+pub trait Listed: Clone + Send + Sync + 'static {
+    const WHAT: &'static str;
+    fn id(&self) -> &str;
+    fn fetch(
+        client: &reqwest::Client,
+        cfg: &HttpConfig,
+        session: &SessionToken,
+    ) -> impl Future<Output = Result<Vec<Self>, String>> + Send;
+}
+
+impl Listed for Model {
+    const WHAT: &'static str = "completion models";
+
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn fetch(
+        client: &reqwest::Client,
+        cfg: &HttpConfig,
+        session: &SessionToken,
+    ) -> Result<Vec<Self>, String> {
+        fetch_models(client, cfg, session).await
+    }
+}
+
+struct Entry<M> {
     token: String,
     /// None while the fetch is running, and empty if it failed.
-    models: watch::Receiver<Option<Vec<Model>>>,
+    models: watch::Receiver<Option<Vec<M>>>,
 }
 
 /// Fetches the model list once per session token, in the background.
-#[derive(Default)]
-pub struct ModelCatalog {
-    entry: Mutex<Option<Entry>>,
+pub struct ModelCatalog<M = Model> {
+    entry: Mutex<Option<Entry<M>>>,
     /// The last list received, used while the next one is being fetched.
-    known: Arc<Mutex<Vec<Model>>>,
+    known: Arc<Mutex<Vec<M>>>,
+}
+
+impl<M> Default for ModelCatalog<M> {
+    fn default() -> Self {
+        Self {
+            entry: Mutex::new(None),
+            known: Arc::default(),
+        }
+    }
 }
 
 pub type Log = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
-impl ModelCatalog {
+impl<M: Listed> ModelCatalog<M> {
     pub fn clear(&self) {
         let mut entry = self.entry.lock().unwrap();
         *entry = None;
@@ -66,7 +102,7 @@ impl ModelCatalog {
         cfg: &HttpConfig,
         session: &SessionToken,
         log: &Log,
-    ) -> watch::Receiver<Option<Vec<Model>>> {
+    ) -> watch::Receiver<Option<Vec<M>>> {
         let mut entry = self.entry.lock().unwrap();
         if let Some(entry) = entry.as_ref() {
             if entry.token == session.token {
@@ -82,10 +118,10 @@ impl ModelCatalog {
         let log = log.clone();
         let known = self.known.clone();
         tokio::spawn(async move {
-            let models = match fetch_models(&client, &cfg, &session).await {
+            let models = match M::fetch(&client, &cfg, &session).await {
                 Ok(models) => {
-                    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-                    log("debug", &format!("completion models: {}", ids.join(", ")));
+                    let ids: Vec<&str> = models.iter().map(M::id).collect();
+                    log("debug", &format!("{}: {}", M::WHAT, ids.join(", ")));
                     models
                 }
                 Err(e) => {
@@ -109,7 +145,7 @@ impl ModelCatalog {
         cfg: &HttpConfig,
         session: &SessionToken,
         log: &Log,
-    ) -> Vec<Model> {
+    ) -> Vec<M> {
         let mut rx = self.subscribe(client, cfg, session, log);
         let models = rx
             .wait_for(Option::is_some)
@@ -118,7 +154,9 @@ impl ModelCatalog {
             .and_then(|models| models.clone());
         models.unwrap_or_default()
     }
+}
 
+impl ModelCatalog {
     /// Returns the model to use without waiting for the network.
     pub fn select(
         &self,
@@ -199,7 +237,7 @@ mod tests {
             api_endpoint: server.url.clone(),
             ..SessionToken::for_test("s1")
         };
-        let catalog = ModelCatalog::default();
+        let catalog = ModelCatalog::<Model>::default();
         // Nothing is known yet, and the server has not answered.
         assert_eq!(
             catalog.select(&client, &cfg, &session, "b", &log()),

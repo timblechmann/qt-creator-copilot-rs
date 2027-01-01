@@ -66,6 +66,38 @@ fn diff(uri: &str, old: &Arc<str>, new: &str, at: Instant) -> Option<Edit> {
 }
 
 impl Edit {
+    /// 0-based first line, and the lines removed and added there. None if the
+    /// edit is too large to have been kept completely.
+    pub fn lines(&self) -> Option<(usize, &[String], &[String])> {
+        (self.removed.len() <= MAX_LINES && self.added.len() <= MAX_LINES).then_some((
+            self.start,
+            &self.removed,
+            &self.added,
+        ))
+    }
+
+    /// The lines the edit left behind.
+    pub fn range(&self) -> std::ops::Range<usize> {
+        self.start..self.start + self.added.len()
+    }
+
+    /// A unified diff hunk without context, with 0-based line numbers.
+    pub fn hunk(&self) -> Option<String> {
+        let (start, removed, added) = self.lines()?;
+        if removed.iter().chain(added).all(|l| l.trim().is_empty()) {
+            return None;
+        }
+        let mut out = format!("@@ -{start},{} +{start},{} @@", removed.len(), added.len());
+        for (sign, lines) in [('-', removed), ('+', added)] {
+            for line in lines {
+                out.push('\n');
+                out.push(sign);
+                out.push_str(line.trim_end_matches('\r'));
+            }
+        }
+        (out.len() <= MAX_BYTES).then_some(out)
+    }
+
     fn touches(&self, other: &Edit) -> bool {
         other.start <= self.start + self.added.len() + 1
             && other.start + other.removed.len() + 1 >= self.start
@@ -136,6 +168,10 @@ impl EditHistory {
 
     pub fn remove(&mut self, uri: &str) {
         self.edits.retain(|e| e.uri != uri);
+    }
+
+    pub fn newest(&self) -> impl Iterator<Item = &Edit> {
+        self.edits.iter().rev()
     }
 
     /// (uri, summary) of the latest edits worth showing, newest first.

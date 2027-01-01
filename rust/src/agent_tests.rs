@@ -372,6 +372,25 @@ async fn context_from_open_files() {
 }
 
 #[tokio::test]
+async fn a_long_counterpart_is_sent_in_part() {
+    let mut h = Harness::new().await;
+    h.open("main.cpp", "paintWidget(painter").await;
+    let filler = "unrelated filler words\n".repeat(500);
+    let header =
+        format!("// Copyright (C) X\n\n{filler}void paintWidget(QPainter *painter);\n{filler}");
+    let uri = h.uri("main.cpp");
+    let params = json!({"uri": uri, "version": 1, "position": {"line": 0, "character": 19},
+        "counterpart": {"uri": h.uri("main.h"), "relativePath": "main.h", "text": header}});
+    let id = h.send("getCompletions", params).await;
+    let conn = h.server.next().await;
+    let context = context_of(&conn);
+    assert!(context.contains("void paintWidget(QPainter"), "{context}");
+    assert!(!context.contains("Copyright"), "{context}");
+    conn.complete(&[")"]).await;
+    h.response(id).await;
+}
+
+#[tokio::test]
 async fn plaintext_files_are_never_context() {
     let mut h = Harness::new().await;
     for name in ["secrets.env", "notes.txt"] {

@@ -426,10 +426,15 @@ impl AppState {
         let candidates: Vec<Candidate> = candidates.into_iter().map(|(c, _)| c).collect();
         let tokens = self.tokens.clone();
         let prefix = documents::prompt_window(job.prefix()).to_string();
-        let snippets = tokio::task::spawn_blocking(move || {
+        let counterpart_text = counterpart.as_ref().map(|(_, text)| text.clone());
+        let (snippets, counterpart_part) = tokio::task::spawn_blocking(move || {
+            let part = counterpart_text
+                .map(|text| similar::relevant_part(&prefix, &text, MAX_COUNTERPART_BYTES));
             // Ask for spares, as some may turn out to be excluded.
             let mut cache = tokens.lock().unwrap();
-            similar::similar_snippets(&mut cache, &prefix, &candidates, MAX_SNIPPETS * 2)
+            let snippets =
+                similar::similar_snippets(&mut cache, &prefix, &candidates, MAX_SNIPPETS * 2);
+            (snippets, part)
         })
         .await
         .unwrap_or_default();
@@ -472,12 +477,13 @@ impl AppState {
         ) {
             items.push(context::Item { priority: 1, text });
         }
-        if let (Some(uri), Some((path, content))) = (&counterpart_uri, &counterpart) {
+        if let (Some(uri), Some((path, _)), Some(part)) =
+            (&counterpart_uri, &counterpart, &counterpart_part)
+        {
             if allowed.contains(uri.as_str()) {
-                let head = context::truncate(content, MAX_COUNTERPART_BYTES);
                 items.push(context::Item {
                     priority: 2,
-                    text: context::snippet_block(path, head),
+                    text: context::snippet_block(path, part),
                 });
             }
         }

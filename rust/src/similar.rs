@@ -1,5 +1,6 @@
 //! Finds the parts of other documents most similar to the code at the cursor.
 
+use crate::context;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -118,6 +119,88 @@ fn best_window(reference: &HashSet<u64>, lines: &[Vec<u64>]) -> Option<(usize, u
     best
 }
 
+/// The lines before the code, if the file starts with a license comment.
+fn license_lines(lines: &[&str]) -> usize {
+    let start = lines.iter().take_while(|l| l.trim().is_empty()).count();
+    let first = lines.get(start).map_or("", |l| l.trim_start());
+    let length = if first.starts_with("//") {
+        lines[start..]
+            .iter()
+            .take_while(|l| l.trim_start().starts_with("//"))
+            .count()
+    } else if first.starts_with("/*") {
+        lines[start..]
+            .iter()
+            .position(|l| l.contains("*/"))
+            .map_or(0, |end| end + 1)
+    } else {
+        0
+    };
+    let comment = lines[start..start + length].join("\n").to_lowercase();
+    if !["copyright", "license", "spdx"]
+        .iter()
+        .any(|word| comment.contains(word))
+    {
+        return 0;
+    }
+    let end = start + length;
+    end + lines[end..]
+        .iter()
+        .take_while(|l| l.trim().is_empty())
+        .count()
+}
+
+/// At most `max_bytes` of `text`: all of it if it fits, else the lines around
+/// what is most similar to the code at the cursor.
+pub fn relevant_part(prefix: &str, text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let all: Vec<&str> = context::truncate(text, MAX_DOCUMENT_BYTES)
+        .split_inclusive('\n')
+        .take(MAX_LINES)
+        .collect();
+    let lines = &all[license_lines(&all)..];
+    let reference: HashSet<u64> = prefix.lines().rev().take(WINDOW).flat_map(tokens).collect();
+    let hashed: Vec<Vec<u64>> = lines.iter().map(|l| tokens(l).collect()).collect();
+    let (mut start, mut end) =
+        best_window(&reference, &hashed).map_or((0, 0), |(start, end, _)| (start, end));
+
+    let shared = |i: usize| hashed[i].iter().filter(|t| reference.contains(t)).count();
+    let mut size: usize = lines[start..end].iter().map(|l| l.len()).sum();
+    // Drop from the less similar side what is too much, then fill up what is left.
+    while size > max_bytes && end - start > 1 {
+        if shared(start) <= shared(end - 1) {
+            size -= lines[start].len();
+            start += 1;
+        } else {
+            end -= 1;
+            size -= lines[end].len();
+        }
+    }
+    loop {
+        let mut grown = false;
+        if end < lines.len() && size + lines[end].len() <= max_bytes {
+            size += lines[end].len();
+            end += 1;
+            grown = true;
+        }
+        if start > 0 && size + lines[start - 1].len() <= max_bytes {
+            start -= 1;
+            size += lines[start].len();
+            grown = true;
+        }
+        if !grown {
+            break;
+        }
+    }
+    // A single line may be longer than the limit.
+    if start == end {
+        end = lines.len().min(start + 1);
+    }
+    context::truncate(&lines[start..end].concat(), max_bytes).to_string()
+}
+
 /// At most one snippet per candidate, the most similar first.
 pub fn similar_snippets(
     cache: &mut TokenCache,
@@ -182,6 +265,32 @@ mod tests {
         assert_eq!(uris, ["close", "some"]);
         assert!(found[0].text.ends_with("palette)"));
         assert_eq!(found[0].text.lines().count(), WINDOW);
+    }
+
+    #[test]
+    fn relevant_part_of_a_long_file() {
+        let license = "// Copyright (C) renderWidget painter\n// SPDX-License-Identifier: X\n\n";
+        let filler = "unrelated filler words\n".repeat(400);
+        let text = format!(
+            "{license}#include <first>\n{filler}void renderWidget(Painter painter)\n{filler}"
+        );
+        let part = relevant_part("renderWidget(painter, ", &text, 3000);
+        assert!(part.contains("void renderWidget"), "{part}");
+        assert!(part.len() <= 3000 && part.len() > 2900, "{}", part.len());
+
+        // Nothing similar: the start, without the license.
+        let part = relevant_part("xyzzy", &text, 3000);
+        assert!(part.starts_with("#include <first>\n"), "{part}");
+        let block = format!("/*\n * License: X\n */\n\nint first;\n{filler}");
+        assert!(relevant_part("", &block, 100).starts_with("int first;"));
+        let documented = format!("// Widgets.\nint first;\n{filler}");
+        assert!(relevant_part("", &documented, 100).starts_with("// Widgets."));
+
+        assert_eq!(relevant_part("xyzzy", license, 3000), license);
+        // Lines too long for the limit are still cut to it.
+        let long = format!("{}\n", "alpha ".repeat(100));
+        assert_eq!(relevant_part("alpha", &long, 50).len(), 50);
+        assert_eq!(relevant_part("xyzzy", &long, 50).len(), 50);
     }
 
     #[test]

@@ -16,6 +16,8 @@ const REPOS_PER_REQUEST: usize = 10;
 const RULE_TTL: Duration = Duration::from_secs(30 * 60);
 const REPO_TTL: Duration = Duration::from_secs(5 * 60);
 const FIRST_BACKOFF: Duration = Duration::from_secs(60);
+#[cfg(not(test))]
+const SSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a check waits for rules; the fetch continues beyond that.
 const WAIT: Duration = Duration::from_secs(3);
 /// Regex rules look at the start of a file only.
@@ -191,48 +193,151 @@ struct Repo {
     /// Empty outside of a repository.
     root: PathBuf,
     urls: Vec<String>,
+    /// The host of a remote is unknown, and with it its rules.
+    unresolved: bool,
 }
 
-fn read_remotes(root: &Path) -> Option<Vec<String>> {
-    let mut command = std::process::Command::new("git");
-    command.arg("-C").arg(root).args(["remote", "-v"]);
-    for variable in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
-        command.env_remove(variable);
-    }
+/// The host name SSH connects to for `host`, if it can be found out.
+pub type HostResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+fn hidden(command: &mut std::process::Command) -> &mut std::process::Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let output = command.stdin(std::process::Stdio::null()).output().ok()?;
+    command.stdin(std::process::Stdio::null())
+}
+
+/// Only prints the configuration, without connecting.
+fn ssh_command(host: &str) -> Option<std::process::Command> {
+    if host.starts_with('-') {
+        return None;
+    }
+    let mut command = std::process::Command::new("ssh");
+    command.args(["-G", "--", host]);
+    Some(command)
+}
+
+fn parse_hostname(config: &str) -> Option<String> {
+    config
+        .lines()
+        .find_map(|line| line.strip_prefix("hostname "))
+        .map(|host| host.trim().to_string())
+        .filter(|host| !host.is_empty())
+}
+
+#[cfg(not(test))]
+fn ssh_hostname(host: &str) -> Option<String> {
+    let mut command = ssh_command(host)?;
+    let mut child = hidden(&mut command)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut config = String::new();
+        let read = std::io::Read::read_to_string(&mut stdout, &mut config);
+        let _ = tx.send(read.map(|_| config));
+    });
+    let config = rx.recv_timeout(SSH_TIMEOUT);
+    if config.is_err() {
+        let _ = child.kill();
+    }
+    let success = child.wait().ok()?.success();
+    parse_hostname(&config.ok()?.ok()?).filter(|_| success)
+}
+
+fn default_resolver() -> HostResolver {
+    #[cfg(not(test))]
+    return Arc::new(ssh_hostname);
+    // Tests must not depend on the SSH setup of the machine.
+    #[cfg(test)]
+    return Arc::new(|_| None);
+}
+
+/// The URLs the rules of a remote may be found under. None if its host is an
+/// alias which cannot be resolved.
+fn remote_urls(remote: &str, resolve: &dyn Fn(&str) -> Option<String>) -> Option<Vec<String>> {
+    let Some(url) = normalize_fetch_url(remote) else {
+        return Some(Vec::new());
+    };
+    let ssh = !remote.contains("://")
+        || ["ssh://", "git+ssh://", "ssh+git://"]
+            .iter()
+            .any(|scheme| remote.starts_with(scheme));
+    let split = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'));
+    let Some((host, path)) = split.filter(|_| ssh) else {
+        return Some(vec![url]);
+    };
+    if host.starts_with('-') {
+        return None;
+    }
+    // An address or a name with a domain means something without SSH's help.
+    let ordinary = |host: &str| host.contains('.') || host.starts_with('[');
+    let mut urls = Vec::new();
+    if ordinary(host) {
+        urls.push(url.clone());
+    }
+    if let Some(mut real) = resolve(host).filter(|real| ordinary(real)) {
+        // GitHub serves SSH on port 443 under a name of its own.
+        let https_port = real
+            .strip_prefix("ssh.")
+            .filter(|domain| *domain == "github.com" || domain.ends_with(".ghe.com"));
+        if let Some(domain) = https_port {
+            real = domain.to_string();
+        }
+        urls.push(format!("https://{real}/{path}"));
+    }
+    (!urls.is_empty()).then_some(urls)
+}
+
+fn read_remotes(root: &Path, resolve: &dyn Fn(&str) -> Option<String>) -> Option<Repo> {
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(root).args(["remote", "-v"]);
+    for variable in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
+        command.env_remove(variable);
+    }
+    // Unlike the configuration, this has the url.<base>.insteadOf rewrites applied.
+    let output = hidden(&mut command).output().ok()?;
     if !output.status.success() {
         return None;
     }
-    let mut urls: Vec<String> = String::from_utf8_lossy(&output.stdout)
+    let mut repo = Repo {
+        root: root.to_path_buf(),
+        urls: Vec::new(),
+        unresolved: false,
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let remotes = stdout
         .lines()
-        .filter_map(|line| {
-            let rest = line.split_once('\t')?.1.strip_suffix(" (fetch)")?;
-            normalize_fetch_url(rest)
-        })
-        .collect();
-    urls.sort();
-    urls.dedup();
-    Some(urls)
+        .filter_map(|line| line.split_once('\t')?.1.strip_suffix(" (fetch)"));
+    for remote in remotes {
+        match remote_urls(remote, resolve) {
+            Some(urls) => repo.urls.extend(urls),
+            None => repo.unresolved = true,
+        }
+    }
+    repo.urls.sort();
+    repo.urls.dedup();
+    Some(repo)
 }
 
 /// None if the repository of `path` cannot be determined.
-fn find_repo(path: &Path) -> Option<Repo> {
+fn find_repo(path: &Path, resolve: &dyn Fn(&str) -> Option<String>) -> Option<Repo> {
     for dir in path.ancestors().skip(1) {
         if dir.join(".git").try_exists().ok()? {
-            return Some(Repo {
-                root: dir.to_path_buf(),
-                urls: read_remotes(dir)?,
-            });
+            return read_remotes(dir, resolve);
         }
     }
     Some(Repo {
         root: PathBuf::new(),
         urls: Vec::new(),
+        unresolved: false,
     })
 }
 
@@ -260,6 +365,7 @@ struct State {
     pending: HashMap<String, watch::Receiver<()>>,
     /// Keyed by directory.
     repos: HashMap<PathBuf, (Repo, Instant)>,
+    hosts: HashMap<String, (Option<String>, Instant)>,
 }
 
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
@@ -268,6 +374,7 @@ pub struct Exclusion {
     state: Arc<Mutex<State>>,
     pub clock: Clock,
     pub wait: Duration,
+    pub resolve_host: HostResolver,
 }
 
 impl Default for Exclusion {
@@ -276,6 +383,7 @@ impl Default for Exclusion {
             state: Arc::default(),
             clock: Arc::new(Instant::now),
             wait: WAIT,
+            resolve_host: default_resolver(),
         }
     }
 }
@@ -309,11 +417,24 @@ impl Exclusion {
         if missing.is_empty() {
             return found;
         }
+        let state = self.state.clone();
+        let resolve_host = self.resolve_host.clone();
         let resolved = tokio::task::spawn_blocking(move || {
+            let resolve = |host: &str| {
+                if let Some((real, at)) = state.lock().unwrap().hosts.get(host) {
+                    if now.duration_since(*at) < REPO_TTL {
+                        return real.clone();
+                    }
+                }
+                let real = resolve_host(host);
+                let entry = (real.clone(), now);
+                state.lock().unwrap().hosts.insert(host.to_string(), entry);
+                real
+            };
             missing
                 .into_iter()
                 .map(|path| {
-                    let repo = find_repo(&path);
+                    let repo = find_repo(&path, &resolve);
                     (path, repo)
                 })
                 .collect::<Vec<_>>()
@@ -426,7 +547,11 @@ impl Exclusion {
             .map_or_else(|| full.clone(), |p| format!("/{}", slashed(p)));
         let now = (self.clock)();
         let state = self.state.lock().unwrap();
-        let mut verdict = Verdict::Allowed;
+        let mut verdict = if repo.unresolved {
+            Verdict::Unknown
+        } else {
+            Verdict::Allowed
+        };
         for url in repo.urls.iter().map(String::as_str).chain([NON_GIT_KEY]) {
             match state.rules.get(url) {
                 Some((rules, at)) if now.duration_since(*at) < RULE_TTL => {
@@ -679,6 +804,124 @@ mod tests {
                 .await;
         });
         assert_eq!(verdicts, [Verdict::Unknown, Verdict::Unknown]);
+    }
+
+    fn resolver(entries: &'static [(&str, &str)]) -> HostResolver {
+        Arc::new(|host| {
+            let entry = entries.iter().find(|(alias, _)| *alias == host);
+            entry.map(|(_, real)| real.to_string())
+        })
+    }
+
+    #[test]
+    fn resolves_ssh_remotes() {
+        let resolve = resolver(&[
+            ("work", "github.com"),
+            ("port", "ssh.github.com"),
+            ("tenant", "ssh.x.ghe.com"),
+            ("echo", "echo"),
+            ("github.com", "10.0.0.1"),
+            ("github.com-work", "github.com"),
+            ("-o.evil", "github.com"),
+        ]);
+        let urls = |remote: &str| remote_urls(remote, &*resolve);
+        let found = |hosts: &[&str]| {
+            let urls = hosts.iter().map(|h| format!("https://{h}/o/r"));
+            Some(urls.collect::<Vec<_>>())
+        };
+        assert_eq!(urls("git@work:o/r"), found(&["github.com"]));
+        assert_eq!(urls("ssh://git@work:22/o/r"), found(&["github.com"]));
+        assert_eq!(urls("git+ssh://work/o/r"), found(&["github.com"]));
+        assert_eq!(urls("port:o/r"), found(&["github.com"]));
+        assert_eq!(urls("tenant:o/r"), found(&["x.ghe.com"]));
+        assert_eq!(
+            urls("git@github.com:o/r"),
+            found(&["github.com", "10.0.0.1"])
+        );
+        assert_eq!(
+            urls("github.com-work:o/r"),
+            found(&["github.com-work", "github.com"])
+        );
+        // Not resolvable: an ordinary name is taken as it is.
+        assert_eq!(urls("git@gitlab.com:o/r"), found(&["gitlab.com"]));
+        assert_eq!(urls("git@other:o/r"), None);
+        assert_eq!(urls("echo:o/r"), None);
+        assert_eq!(urls("-o.evil:o/r"), None);
+        // HTTPS does not go through SSH.
+        assert_eq!(urls("https://work/o/r"), found(&["work"]));
+        assert_eq!(urls("/home/me/repo"), Some(Vec::new()));
+    }
+
+    #[test]
+    fn asks_ssh_for_the_configuration_only() {
+        let command = ssh_command("work").unwrap();
+        assert_eq!(command.get_program(), "ssh");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["-G", "--", "work"]);
+        assert!(ssh_command("-oProxyCommand=x").is_none());
+        assert_eq!(
+            parse_hostname("user git\nhostname github.com\nport 22\n").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(parse_hostname("user git\n"), None);
+    }
+
+    #[tokio::test]
+    async fn applies_the_rules_behind_a_host_alias() {
+        let mut server = MockServer::start().await;
+        let account = account(&server);
+        let dir = repo("git@work:o/r.git");
+        let other = repo("git@work:o/other.git");
+        let calls = Arc::new(AtomicU64::new(0));
+        let count = calls.clone();
+        let exclusion = Exclusion {
+            resolve_host: Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Some("github.com".into())
+            }),
+            ..Default::default()
+        };
+        let files = [file(&dir, "secret.txt", ""), file(&other, "a.txt", "")];
+        let (verdicts, ()) = tokio::join!(exclusion.check(&account, &files), async {
+            let conn = server.next().await;
+            assert!(
+                conn.path.contains("github.com%2Fo%2Fr.git"),
+                "{}",
+                conn.path
+            );
+            assert!(!conn.path.contains("work"), "{}", conn.path);
+            conn.ok(json!([rules(&[]), rules(&["secret.txt"])])).await;
+        });
+        assert_eq!(verdicts, [Verdict::Excluded, Verdict::Allowed]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unresolved_host_alias_fails_closed() {
+        let mut server = MockServer::start().await;
+        let account = account(&server);
+        let dir = repo("git@work:o/r.git");
+        let files = [file(&dir, "a.txt", "")];
+        let exclusion = Exclusion::default();
+        let (verdicts, ()) = tokio::join!(exclusion.check(&account, &files), async {
+            server.next().await.ok(json!([rules(&[])])).await;
+        });
+        assert_eq!(verdicts, [Verdict::Unknown]);
+    }
+
+    #[tokio::test]
+    async fn rewritten_remotes_are_followed() {
+        let mut server = MockServer::start().await;
+        let account = account(&server);
+        let dir = repo("gh:o/r.git");
+        dir.git(&["config", "url.https://github.com/.insteadOf", "gh:"]);
+        let files = [file(&dir, "a.txt", "")];
+        let exclusion = Exclusion::default();
+        let (verdicts, ()) = tokio::join!(exclusion.check(&account, &files), async {
+            let conn = server.next().await;
+            assert!(conn.path.contains("github.com%2Fo%2Fr"), "{}", conn.path);
+            conn.ok(json!([rules(&["a.txt"]), rules(&[])])).await;
+        });
+        assert_eq!(verdicts, [Verdict::Excluded]);
     }
 
     #[tokio::test]

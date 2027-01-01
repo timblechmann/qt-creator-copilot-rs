@@ -66,7 +66,7 @@ If your organization configures
 [content exclusion](https://docs.github.com/en/copilot/how-tos/configure-content-exclusion),
 excluded files are neither completed nor sent as context. Nothing is sent when
 the rules cannot be determined. Determining them needs `git` for files in a
-repository.
+repository, and `ssh` for remotes which name an SSH host alias.
 Sign out any time from the settings page; this removes your stored sign-in.
 
 ## License

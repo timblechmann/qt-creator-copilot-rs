@@ -8,7 +8,7 @@ homepage = "https://github.com/timblechmann/qt-creator-copilot-rs"
 
 [dependencies]
 directories = "6"
-globset = "0.4"
+globset = { version = "0.4", default-features = false }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls-no-provider"] }
 rustc-hash = "2"
@@ -32,4 +32,4 @@ codegen-units = 1
 strip = true
 
 [dev-dependencies]
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["net"] }

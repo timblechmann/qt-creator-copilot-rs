@@ -151,6 +151,7 @@ add_qtc_plugin(CopilotRs
     copilotrsplugin.cpp
     copilotsettings.cpp copilotsettings.h
     copilottr.h
+    nexteditsuggestion.cpp nexteditsuggestion.h
 )
 
 add_dependencies(CopilotRs qtc_copilotrs_agent)

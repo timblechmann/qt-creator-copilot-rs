@@ -45,7 +45,7 @@ from the project's settings.
 - **Display delay** — how long after your last keystroke an automatically
   requested suggestion appears at the earliest (500 ms by default, 0 to show it
   as soon as it arrives). Suggestions you ask for yourself are not delayed.
-- **Suggest next edits** — off by default, see below.
+- **Suggest next edits** — on by default, see below.
 - **Use context from other open files** — send content from more files than the
   one you are editing to improve suggestions (on by default): similar parts of
   other open files of the same language, recent edits made to open files, and

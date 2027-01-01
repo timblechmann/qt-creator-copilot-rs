@@ -85,7 +85,7 @@ CopilotSettings::CopilotSettings()
     nextEditSuggestions.setDisplayName(Tr::tr("Suggest Next Edits"));
     nextEditSuggestions.setSettingsKey("CopilotRs.NextEditSuggestions");
     nextEditSuggestions.setLabelText(Tr::tr("Suggest next edits"));
-    nextEditSuggestions.setDefaultValue(false);
+    nextEditSuggestions.setDefaultValue(true);
     nextEditSuggestions.setToolTip(
         Tr::tr("After you edit a file, preview the change likely to follow nearby, including "
                "rewrites and deletions. Press Tab to go there and apply it, or Esc to dismiss "

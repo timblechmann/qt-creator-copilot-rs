@@ -59,7 +59,15 @@ jobs:
     - uses: Swatinem/rust-cache@v2
       with:
         workspaces: agent
-    - run: cargo test --manifest-path agent/Cargo.toml --locked
+    - name: Test
+      shell: bash
+      # Failures are repeated as an annotation, which is shown on the run.
+      run: |
+        cargo test --manifest-path agent/Cargo.toml --locked 2>&1 | tee test.log || {
+          message=$(grep -A4 'panicked at' test.log | head -40 | awk '{printf "%s%%0A", $0}')
+          echo "::error::$message"
+          exit 1
+        }
 
   build:
     name: ${{ matrix.config.name }}, Qt Creator ${{ matrix.qtc.version }}

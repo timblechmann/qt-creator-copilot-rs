@@ -151,7 +151,13 @@ impl TempDir {
     pub fn new() -> Self {
         let path = std::env::temp_dir().join(format!("qtc-copilot-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();
-        Self(std::fs::canonicalize(path).unwrap())
+        // Resolve symbolic links, as the temporary directory of macOS is behind
+        // one. On Windows that yields a `\\?\` path, which Git does not accept.
+        if cfg!(windows) {
+            Self(path)
+        } else {
+            Self(std::fs::canonicalize(path).unwrap())
+        }
     }
 
     pub fn path(&self) -> &std::path::Path {

@@ -15,6 +15,7 @@ public:
     CopilotSettings();
 
     Utils::BoolAspect autoComplete{this};
+    Utils::IntegerAspect displayDelay{this};
     Utils::BoolAspect enableCopilot{this};
     Utils::BoolAspect useOpenFilesContext{this};
     Utils::StringSelectionAspect model{this};

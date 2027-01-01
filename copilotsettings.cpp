@@ -73,6 +73,15 @@ CopilotSettings::CopilotSettings()
     autoComplete.setToolTip(Tr::tr("Automatically request suggestions for the current text cursor "
                                    "position after changes to the document."));
 
+    displayDelay.setDisplayName(Tr::tr("Display Delay"));
+    displayDelay.setSettingsKey("CopilotRs.DisplayDelay");
+    displayDelay.setLabelText(Tr::tr("Display delay:"));
+    displayDelay.setRange(0, 5000);
+    displayDelay.setSuffix(Tr::tr(" ms"));
+    displayDelay.setDefaultValue(500);
+    displayDelay.setToolTip(Tr::tr("The minimum time between the last keystroke and the "
+                                   "appearance of an automatically requested suggestion."));
+
     proxy.setDisplayName(Tr::tr("Proxy"));
     proxy.setDisplayStyle(StringAspect::DisplayStyle::LineEditDisplay);
     proxy.setSettingsKey("CopilotRs.Proxy");
@@ -125,6 +134,7 @@ CopilotSettings::CopilotSettings()
     // TODO: As a workaround we set the enabler after reading the settings, as that does not signal
     // a change.
     autoComplete.setEnabler(&enableCopilot);
+    displayDelay.setEnabler(&autoComplete);
     useOpenFilesContext.setEnabler(&enableCopilot);
     model.setEnabler(&enableCopilot);
     githubEnterpriseUrl.setEnabler(&enableCopilot);
@@ -164,6 +174,7 @@ CopilotSettings::CopilotSettings()
                 new AuthWidget, br,
                 enableCopilot, br,
                 autoComplete, br,
+                displayDelay, br,
                 useOpenFilesContext, br,
                 model, br,
                 githubEnterpriseUrl, br,

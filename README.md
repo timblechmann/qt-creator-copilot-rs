@@ -39,9 +39,12 @@ from the project's settings.
 
 ## Settings
 
-- **Auto request** — request a suggestion automatically 100 ms after you stop
+- **Auto request** — request a suggestion automatically 150 ms after you stop
   typing (on by default). When off, trigger one manually with
   *Request Copilot Suggestion*.
+- **Display delay** — how long after your last keystroke an automatically
+  requested suggestion appears at the earliest (500 ms by default, 0 to show it
+  as soon as it arrives). Suggestions you ask for yourself are not delayed.
 - **Use context from other open files** — send content from more files than the
   one you are editing to improve suggestions (on by default): similar parts of
   other open files of the same language, recent edits made to open files, and

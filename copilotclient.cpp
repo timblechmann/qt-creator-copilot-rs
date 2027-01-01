@@ -35,7 +35,7 @@ using namespace Core;
 
 static Q_LOGGING_CATEGORY(copilotClientLog, "qtc.copilotrs.client", QtWarningMsg)
 
-constexpr int requestDelayMs = 100;
+constexpr int requestDelayMs = 150;
 constexpr int cancelledErrorCode = -32800;
 
 namespace CopilotRs::Internal {
@@ -380,12 +380,17 @@ void CopilotClient::watchEditor(TextEditorWidget *editor)
     connect(editor, &TextEditorWidget::destroyed, this, [this, editor] {
         delete m_scheduledRequests.take(editor);
         m_scheduledPositions.remove(editor);
+        m_displayDeadlines.remove(editor);
         m_suggestionIds.remove(editor);
         m_watchedEditors.remove(editor);
         cancelRunningRequest(editor);
     });
     connect(editor, &TextEditorWidget::cursorPositionChanged, this, [this, editor] {
         cancelRunningRequest(editor);
+    });
+    connect(editor, &TextEditorWidget::selectionChanged, this, [this, editor] {
+        if (editor->textCursor().hasSelection())
+            cancelRunningRequest(editor);
     });
 }
 
@@ -404,6 +409,8 @@ void CopilotClient::scheduleRequest(TextEditorWidget *editor)
         });
     }
     m_scheduledPositions.insert(editor, editor->textCursor().position());
+    m_displayDeadlines.insert(editor,
+                              QDeadlineTimer(settings().displayDelay(), Qt::PreciseTimer));
     timer->start(requestDelayMs);
 }
 
@@ -452,6 +459,9 @@ void CopilotClient::requestCompletions(TextEditorWidget *editor, RequestKind kin
         return;
     }
 
+    // A pending automatic request must not replace an explicit one.
+    if (QTimer *scheduled = m_scheduledRequests.value(editor))
+        scheduled->stop();
     cancelRunningRequest(editor);
     watchEditor(editor);
     // Open documents may be used as context.
@@ -479,6 +489,8 @@ void CopilotClient::requestCompletions(TextEditorWidget *editor, RequestKind kin
     RunningRequest request{requestId, kind, position, editor->document()->revision()};
     if (alternatives)
         request.shown = editor->currentSuggestion();
+    if (kind == RequestKind::Automatic)
+        request.showAt = m_displayDeadlines.value(editor);
     m_runningRequests.insert(editor, request);
 
     sendRequest(
@@ -489,14 +501,34 @@ void CopilotClient::requestCompletions(TextEditorWidget *editor, RequestKind kin
             // Replies to requests which have been replaced are of no interest.
             if (!editor || m_runningRequests.value(editor).id != requestId)
                 return;
-            const RunningRequest request = m_runningRequests.take(editor);
             if (!result) {
+                m_runningRequests.remove(editor);
                 if (errorCode != cancelledErrorCode)
                     qCWarning(copilotClientLog) << result.error();
                 return;
             }
-            handleCompletions(completionsFromJson(*result), request, editor);
+            finishRequest(completionsFromJson(*result), requestId, editor);
         });
+}
+
+// Holds the reply back until it is due. The request stays running until then, so
+// that whatever cancels it also discards the reply.
+void CopilotClient::finishRequest(const Completions &result,
+                                  int requestId,
+                                  TextEditorWidget *editor)
+{
+    const QDeadlineTimer showAt = m_runningRequests.value(editor).showAt;
+    if (!showAt.hasExpired()) {
+        QTimer::singleShot(showAt.remainingTime(),
+                           Qt::PreciseTimer,
+                           this,
+                           [this, result, requestId, editor = QPointer<TextEditorWidget>(editor)] {
+                               if (editor && m_runningRequests.value(editor).id == requestId)
+                                   finishRequest(result, requestId, editor);
+                           });
+        return;
+    }
+    handleCompletions(result, m_runningRequests.take(editor), editor);
 }
 
 bool CopilotClient::isStillAt(TextEditorWidget *editor, const RunningRequest &request) const

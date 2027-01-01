@@ -12,6 +12,7 @@
 #include <utils/filepath.h>
 #include <utils/result.h>
 
+#include <QDeadlineTimer>
 #include <QHash>
 #include <QObject>
 #include <QPointer>
@@ -71,6 +72,8 @@ private:
         RequestKind kind = RequestKind::Automatic;
         TextPos position;
         int revision = 0;
+        // Expired unless the reply is to be held back.
+        QDeadlineTimer showAt;
         // The suggestion on screen which the reply is meant to replace.
         const TextEditor::TextSuggestion *shown = nullptr;
     };
@@ -84,6 +87,9 @@ private:
     void closeDisabledDocuments();
     void documentContentsChanged(TextEditor::TextDocument *document, int position, int charsAdded);
     void watchEditor(TextEditor::TextEditorWidget *editor);
+    void finishRequest(const Completions &result,
+                       int requestId,
+                       TextEditor::TextEditorWidget *editor);
     void handlePartialCompletions(int requestId, const QJsonObject &result);
     void handleCompletions(const Completions &result,
                            const RunningRequest &request,
@@ -111,6 +117,7 @@ private:
     CounterpartFinder m_counterparts;
     QHash<TextEditor::TextEditorWidget *, QTimer *> m_scheduledRequests;
     QHash<TextEditor::TextEditorWidget *, int> m_scheduledPositions;
+    QHash<TextEditor::TextEditorWidget *, QDeadlineTimer> m_displayDeadlines;
 };
 
 // The plugin owns the single shared client; the auth widget uses it via these.

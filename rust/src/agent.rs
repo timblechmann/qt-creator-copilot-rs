@@ -126,8 +126,9 @@ pub struct AppState {
     out: Tx,
 }
 
-fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, String> {
-    serde_json::from_value(v.clone()).map_err(|e| format!("invalid params: {}", e))
+/// Takes the value, as it may hold whole documents.
+fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, String> {
+    serde_json::from_value(v).map_err(|e| format!("invalid params: {}", e))
 }
 
 fn file_name(uri: &str) -> &str {
@@ -431,9 +432,8 @@ impl AppState {
             let part = counterpart_text
                 .map(|text| similar::relevant_part(&prefix, &text, MAX_COUNTERPART_BYTES));
             // Ask for spares, as some may turn out to be excluded.
-            let mut cache = tokens.lock().unwrap();
             let snippets =
-                similar::similar_snippets(&mut cache, &prefix, &candidates, MAX_SNIPPETS * 2);
+                similar::similar_snippets(&tokens, &prefix, &candidates, MAX_SNIPPETS * 2);
             (snippets, part)
         })
         .await
@@ -731,7 +731,7 @@ async fn dispatch(state: &Arc<AppState>, req: Request) {
     let id = req.id;
     macro_rules! params {
         () => {
-            match parse(&req.params) {
+            match parse(req.params) {
                 Ok(p) => p,
                 Err(e) => return state.send(Response::err(id, ERR_INVALID_PARAMS, e).to_line()),
             }
@@ -814,7 +814,7 @@ async fn dispatch(state: &Arc<AppState>, req: Request) {
         | "listModels" => {
             let st = state.clone();
             let method = req.method.clone();
-            let params = req.params.clone();
+            let params = req.params;
             // Registered here so that a cancel request which follows at once
             // cannot get lost.
             let cancel = CancellationToken::new();
@@ -875,7 +875,7 @@ async fn handle_async(
     let internal = |e| (ERR_INTERNAL, e);
     match method {
         "checkStatus" => {
-            let p: CheckStatusParams = parse(&params).map_err(|e| (ERR_INVALID_PARAMS, e))?;
+            let p: CheckStatusParams = parse(params).map_err(|e| (ERR_INVALID_PARAMS, e))?;
             let Some(stored) = state.store.load() else {
                 return status("NotSignedIn", "");
             };
@@ -928,7 +928,7 @@ async fn handle_async(
             Ok(json!(result))
         }
         "signInConfirm" => {
-            let p: SignInConfirmParams = parse(&params).map_err(|e| (ERR_INVALID_PARAMS, e))?;
+            let p: SignInConfirmParams = parse(params).map_err(|e| (ERR_INVALID_PARAMS, e))?;
             let pending = state.pending.lock().await.get(&p.user_code).cloned();
             let Some(pending) = pending else {
                 return Err(internal(format!(
@@ -967,7 +967,7 @@ async fn handle_async(
             status("NotSignedIn", "")
         }
         "getCompletions" => {
-            let p: GetCompletionsParams = parse(&params).map_err(|e| (ERR_INVALID_PARAMS, e))?;
+            let p: GetCompletionsParams = parse(params).map_err(|e| (ERR_INVALID_PARAMS, e))?;
             let completions = state.completions(id, p).await.map_err(internal)?;
             Ok(json!(CompletionsResult { completions }))
         }

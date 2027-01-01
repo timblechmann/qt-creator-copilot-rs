@@ -1,9 +1,9 @@
 //! Finds the parts of other documents most similar to the code at the cursor.
 
 use crate::context;
-use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use std::hash::BuildHasher;
+use std::sync::{Arc, Mutex};
 
 const WINDOW: usize = 60;
 const MAX_LINES: usize = 3000;
@@ -20,11 +20,7 @@ const STOP_WORDS: &[&str] = &[
 fn tokens(line: &str) -> impl Iterator<Item = u64> + '_ {
     line.split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|word| word.len() > 1 && !STOP_WORDS.contains(word))
-        .map(|word| {
-            let mut hasher = DefaultHasher::new();
-            word.hash(&mut hasher);
-            hasher.finish()
-        })
+        .map(|word| FxBuildHasher.hash_one(word))
 }
 
 /// Languages whose files are worth comparing with each other.
@@ -36,12 +32,40 @@ pub fn language_family(language: &str) -> &str {
     }
 }
 
-type Lines = Arc<Vec<Vec<u64>>>;
+/// The tokens of the lines of a text, in one allocation for all lines.
+#[derive(Default)]
+struct Lines {
+    tokens: Vec<u64>,
+    /// Where the tokens of each line end.
+    ends: Vec<u32>,
+}
+
+impl Lines {
+    fn new<'a>(lines: impl Iterator<Item = &'a str>) -> Self {
+        let mut out = Self::default();
+        for line in lines {
+            out.tokens.extend(tokens(line));
+            out.ends.push(out.tokens.len() as u32);
+        }
+        out.tokens.shrink_to_fit();
+        out.ends.shrink_to_fit();
+        out
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn line(&self, index: usize) -> &[u64] {
+        let start = index.checked_sub(1).map_or(0, |i| self.ends[i]);
+        &self.tokens[start as usize..self.ends[index] as usize]
+    }
+}
 
 /// Tokenized lines of documents, kept as long as their version is current.
 #[derive(Default)]
 pub struct TokenCache {
-    entries: HashMap<String, (i64, Lines)>,
+    entries: FxHashMap<String, (i64, Arc<Lines>)>,
 }
 
 impl TokenCache {
@@ -49,18 +73,11 @@ impl TokenCache {
         self.entries.remove(uri);
     }
 
-    fn lines(&mut self, candidate: &Candidate) -> Lines {
+    fn lines(&mut self, candidate: &Candidate) -> Arc<Lines> {
         match self.entries.get(&candidate.uri) {
             Some((version, lines)) if *version == candidate.version => lines.clone(),
             _ => {
-                let lines: Lines = Arc::new(
-                    candidate
-                        .text
-                        .lines()
-                        .take(MAX_LINES)
-                        .map(|l| tokens(l).collect())
-                        .collect(),
-                );
+                let lines = Arc::new(Lines::new(candidate.text.lines().take(MAX_LINES)));
                 self.entries
                     .insert(candidate.uri.clone(), (candidate.version, lines.clone()));
                 lines
@@ -83,12 +100,12 @@ pub struct Snippet {
 }
 
 /// The window of lines with the highest Jaccard similarity to `reference`.
-fn best_window(reference: &HashSet<u64>, lines: &[Vec<u64>]) -> Option<(usize, usize, f64)> {
-    let mut counts: HashMap<u64, usize> = HashMap::new();
+fn best_window(reference: &FxHashSet<u64>, lines: &Lines) -> Option<(usize, usize, f64)> {
+    let mut counts: FxHashMap<u64, usize> = FxHashMap::default();
     let mut shared = 0;
     let mut best: Option<(usize, usize, f64)> = None;
     for end in 0..lines.len() {
-        for token in &lines[end] {
+        for token in lines.line(end) {
             let count = counts.entry(*token).or_default();
             if *count == 0 && reference.contains(token) {
                 shared += 1;
@@ -96,7 +113,7 @@ fn best_window(reference: &HashSet<u64>, lines: &[Vec<u64>]) -> Option<(usize, u
             *count += 1;
         }
         if end >= WINDOW {
-            for token in &lines[end - WINDOW] {
+            for token in lines.line(end - WINDOW) {
                 if let Some(count) = counts.get_mut(token) {
                     *count -= 1;
                     if *count == 0 {
@@ -161,12 +178,18 @@ pub fn relevant_part(prefix: &str, text: &str, max_bytes: usize) -> String {
         .take(MAX_LINES)
         .collect();
     let lines = &all[license_lines(&all)..];
-    let reference: HashSet<u64> = prefix.lines().rev().take(WINDOW).flat_map(tokens).collect();
-    let hashed: Vec<Vec<u64>> = lines.iter().map(|l| tokens(l).collect()).collect();
+    let reference: FxHashSet<u64> = prefix.lines().rev().take(WINDOW).flat_map(tokens).collect();
+    let hashed = Lines::new(lines.iter().copied());
     let (mut start, mut end) =
         best_window(&reference, &hashed).map_or((0, 0), |(start, end, _)| (start, end));
 
-    let shared = |i: usize| hashed[i].iter().filter(|t| reference.contains(t)).count();
+    let shared = |i: usize| {
+        hashed
+            .line(i)
+            .iter()
+            .filter(|t| reference.contains(t))
+            .count()
+    };
     let mut size: usize = lines[start..end].iter().map(|l| l.len()).sum();
     // Drop from the less similar side what is too much, then fill up what is left.
     while size > max_bytes && end - start > 1 {
@@ -203,36 +226,44 @@ pub fn relevant_part(prefix: &str, text: &str, max_bytes: usize) -> String {
 
 /// At most one snippet per candidate, the most similar first.
 pub fn similar_snippets(
-    cache: &mut TokenCache,
+    cache: &Mutex<TokenCache>,
     prefix: &str,
     candidates: &[Candidate],
     count: usize,
 ) -> Vec<Snippet> {
-    let reference: HashSet<u64> = prefix.lines().rev().take(WINDOW).flat_map(tokens).collect();
+    let reference: FxHashSet<u64> = prefix.lines().rev().take(WINDOW).flat_map(tokens).collect();
     if reference.is_empty() {
         return Vec::new();
     }
-    let mut snippets: Vec<Snippet> = candidates
+    // All at once, so that a document closed meanwhile does not get cached
+    // again. Comparing happens without the lock.
+    let lines: Vec<Arc<Lines>> = {
+        let mut cache = cache.lock().unwrap();
+        candidates.iter().map(|c| cache.lines(c)).collect()
+    };
+    let mut found: Vec<_> = candidates
         .iter()
-        .filter_map(|candidate| {
-            let lines = cache.lines(candidate);
-            let (start, end, score) = best_window(&reference, &lines)?;
+        .zip(lines)
+        .filter_map(|(candidate, lines)| Some((candidate, best_window(&reference, &lines)?)))
+        .collect();
+    found.sort_by(|(_, a), (_, b)| b.2.total_cmp(&a.2));
+    found
+        .into_iter()
+        .take(count)
+        .map(|(candidate, (start, end, score))| {
             let text: Vec<&str> = candidate
                 .text
                 .lines()
                 .skip(start)
                 .take(end - start)
                 .collect();
-            Some(Snippet {
+            Snippet {
                 uri: candidate.uri.clone(),
                 text: text.join("\n"),
                 score,
-            })
+            }
         })
-        .collect();
-    snippets.sort_by(|a, b| b.score.total_cmp(&a.score));
-    snippets.truncate(count);
-    snippets
+        .collect()
 }
 
 #[cfg(test)]
@@ -249,7 +280,7 @@ mod tests {
 
     #[test]
     fn ranks_by_similarity() {
-        let mut cache = TokenCache::default();
+        let cache = Mutex::default();
         let filler = "unrelated filler words\n".repeat(200);
         let candidates = [
             candidate("far", 1, "completely different\n"),
@@ -260,7 +291,7 @@ mod tests {
                 &format!("{filler}renderWidget(painter, rect, palette)\n"),
             ),
         ];
-        let found = similar_snippets(&mut cache, "renderWidget(painter, rect, ", &candidates, 4);
+        let found = similar_snippets(&cache, "renderWidget(painter, rect, ", &candidates, 4);
         let uris: Vec<&str> = found.iter().map(|s| s.uri.as_str()).collect();
         assert_eq!(uris, ["close", "some"]);
         assert!(found[0].text.ends_with("palette)"));
@@ -295,10 +326,10 @@ mod tests {
 
     #[test]
     fn cache_follows_versions() {
-        let mut cache = TokenCache::default();
-        let found = similar_snippets(&mut cache, "alpha", &[candidate("u", 1, "alpha")], 1);
+        let cache = Mutex::default();
+        let found = similar_snippets(&cache, "alpha", &[candidate("u", 1, "alpha")], 1);
         assert_eq!(found.len(), 1);
-        let found = similar_snippets(&mut cache, "alpha", &[candidate("u", 2, "beta")], 1);
+        let found = similar_snippets(&cache, "alpha", &[candidate("u", 2, "beta")], 1);
         assert!(found.is_empty());
     }
 }

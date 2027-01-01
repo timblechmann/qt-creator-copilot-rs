@@ -1,5 +1,6 @@
 mod agent;
 mod auth;
+mod cache;
 mod completion;
 mod documents;
 mod http;

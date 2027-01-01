@@ -82,6 +82,7 @@ private:
     void failPendingRequests(const QString &error);
     void documentContentsChanged(TextEditor::TextDocument *document, int position, int charsAdded);
     void watchEditor(TextEditor::TextEditorWidget *editor);
+    void handlePartialCompletions(int requestId, const QJsonObject &result);
     void handleCompletions(const Completions &result,
                            const RunningRequest &request,
                            TextEditor::TextEditorWidget *editor);
@@ -101,6 +102,8 @@ private:
     QHash<Utils::FilePath, int> m_documentVersions;
     // The documents the agent knows about, by the path it knows them by.
     QHash<TextEditor::TextDocument *, Utils::FilePath> m_openedDocuments;
+    // Identifiers of the suggestions on screen, by their text.
+    QHash<TextEditor::TextEditorWidget *, QHash<QString, QString>> m_suggestionIds;
     QSet<TextEditor::TextEditorWidget *> m_watchedEditors;
     QHash<TextEditor::TextEditorWidget *, QTimer *> m_scheduledRequests;
     QHash<TextEditor::TextEditorWidget *, int> m_scheduledPositions;

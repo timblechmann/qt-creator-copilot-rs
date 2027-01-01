@@ -14,6 +14,8 @@ pub struct SessionToken {
     pub expires_at_unix: i64,
     pub api_endpoint: String,
     pub proxy_endpoint: String,
+    /// The account has a quota, as on the free plan.
+    pub limited_quota: bool,
 }
 impl SessionToken {
     #[cfg(test)]
@@ -23,6 +25,7 @@ impl SessionToken {
             expires_at_unix: 0,
             api_endpoint: String::new(),
             proxy_endpoint: String::new(),
+            limited_quota: false,
         }
     }
 

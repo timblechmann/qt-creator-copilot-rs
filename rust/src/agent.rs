@@ -1,18 +1,21 @@
 //! Request handling.
 
+use crate::cache::{CacheKey, CompletionCache};
 use crate::completion::{self, CompletionRequest};
 use crate::documents::{self, DocumentStore};
 use crate::models::{self, ModelCatalog};
 use crate::protocol::*;
 use crate::{auth, http, token};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::sync::{mpsc, watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 type Tx = mpsc::UnboundedSender<String>;
+
+const MAX_SOURCES: usize = 32;
 
 #[derive(Debug, Clone, Default)]
 struct Preferences {
@@ -20,13 +23,16 @@ struct Preferences {
 }
 
 /// Everything needed to request completions at one place.
+#[derive(Clone)]
 struct Job {
+    uri: String,
     language: String,
     text: Arc<str>,
     /// Byte offset of the cursor.
     offset: usize,
     position: TextPos,
     explicit: bool,
+    speculative: bool,
 }
 
 impl Job {
@@ -35,6 +41,60 @@ impl Job {
     }
     fn suffix(&self) -> &str {
         &self.text[self.offset..]
+    }
+    fn key(&self, model: &str) -> CacheKey {
+        CacheKey {
+            uri: self.uri.clone(),
+            language: self.language.clone(),
+            model: model.to_string(),
+            prefix_len: self.offset,
+            prefix: documents::prompt_window(self.prefix()).to_string(),
+            suffix: documents::suffix_window(self.suffix()).to_string(),
+        }
+    }
+    /// The place the cursor ends up at when `completion` is accepted.
+    fn accepted(&self, completion: &str) -> Job {
+        // The editor leaves the cursor behind the rest of the line.
+        let rest = self.suffix().split('\n').next().unwrap_or_default();
+        let text = format!("{}{}{}", self.prefix(), completion, self.suffix());
+        Job {
+            offset: self.offset + completion.len() + rest.len(),
+            text: text.into(),
+            explicit: false,
+            speculative: true,
+            ..self.clone()
+        }
+    }
+}
+
+/// A suggestion handed out, remembered in case it gets displayed.
+struct Source {
+    uuid: String,
+    job: Arc<Job>,
+    model: String,
+    text: String,
+}
+
+struct Prefetch {
+    key: CacheKey,
+    cancel: CancellationToken,
+    /// Closed once the request has ended.
+    done: watch::Receiver<()>,
+    /// The suggestion whose acceptance is anticipated.
+    from: Arc<Job>,
+    suggestion: String,
+}
+
+impl Prefetch {
+    /// Whether `text` can still lead to the anticipated place.
+    fn matches(&self, text: &str) -> bool {
+        let (before, after) = (self.from.prefix(), self.from.suffix());
+        text.len() >= before.len() + after.len()
+            && text.starts_with(before)
+            && text.ends_with(after)
+            && text
+                .get(before.len()..text.len() - after.len())
+                .is_some_and(|typed| self.suggestion.starts_with(typed))
     }
 }
 
@@ -46,7 +106,10 @@ pub struct AppState {
     session: Mutex<Option<token::SessionToken>>,
     pending: Mutex<HashMap<String, auth::PendingDeviceAuth>>,
     cancellations: Mutex<HashMap<i64, CancellationToken>>,
+    cache: SyncMutex<CompletionCache>,
     models: ModelCatalog,
+    sources: SyncMutex<VecDeque<Source>>,
+    prefetch: SyncMutex<Option<Prefetch>>,
     store: token::TokenStore,
     out: Tx,
 }
@@ -55,11 +118,11 @@ fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, String> {
     serde_json::from_value(v.clone()).map_err(|e| format!("invalid params: {}", e))
 }
 
-fn item(job: &Job, text: String) -> CompletionItem {
+fn item(job: &Job, uuid: String, text: String) -> CompletionItem {
     CompletionItem {
         display_text: text.clone(),
         text,
-        uuid: uuid::Uuid::new_v4().to_string(),
+        uuid,
         position: job.position,
         range: TextRange {
             start: job.position,
@@ -81,7 +144,10 @@ impl AppState {
             session: Mutex::new(None),
             pending: Mutex::default(),
             cancellations: Mutex::default(),
+            cache: SyncMutex::default(),
             models: ModelCatalog::default(),
+            sources: SyncMutex::default(),
+            prefetch: SyncMutex::default(),
             store,
             out,
         })
@@ -109,15 +175,25 @@ impl AppState {
         )
     }
 
+    fn cancel_prefetch(&self) {
+        if let Some(prefetch) = self.prefetch.lock().unwrap().take() {
+            prefetch.cancel.cancel();
+        }
+    }
+
     pub async fn cancel_all(&self) {
         for token in self.cancellations.lock().await.values() {
             token.cancel();
         }
+        self.cancel_prefetch();
     }
 
     /// Drops everything which was obtained for the current account or settings.
     async fn forget_account(&self) {
         *self.session.lock().await = None;
+        self.cancel_prefetch();
+        self.cache.lock().unwrap().clear();
+        self.sources.lock().unwrap().clear();
         self.models.clear();
     }
 
@@ -175,41 +251,200 @@ impl AppState {
         let offset =
             documents::utf16_pos_to_byte_offset(&text, p.position.line, p.position.character)?;
         Some(Job {
+            uri: p.uri,
             language,
             text,
             offset,
             position: p.position,
             explicit: p.explicit,
+            speculative: false,
         })
     }
 
-    async fn completions(&self, p: GetCompletionsParams) -> Result<Vec<CompletionItem>, String> {
+    /// Requests completions from the service and caches them.
+    async fn fetch(
+        &self,
+        session: &token::SessionToken,
+        job: &Job,
+        model: &str,
+        mut on_choice: impl FnMut(&str),
+    ) -> Result<Vec<String>, String> {
+        let key = job.key(model);
+        let request = CompletionRequest {
+            model,
+            prompt: &key.prefix,
+            suffix: &key.suffix,
+            language: &job.language,
+            explicit: job.explicit,
+            speculative: job.speculative,
+        };
+        let (client, cfg) = self.connection().await;
+        let generation = self.cache.lock().unwrap().generation();
+        let streamed =
+            completion::request_completions(&client, &cfg, session, &request, |_, text| {
+                let text = text.trim_end();
+                if !text.is_empty() {
+                    on_choice(text);
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut seen = HashSet::new();
+        let texts: Vec<String> = streamed
+            .choices
+            .iter()
+            .map(|(_, text)| text.trim_end())
+            .filter(|text| !text.is_empty() && seen.insert(text.trim()))
+            .map(str::to_string)
+            .collect();
+        if streamed.complete {
+            let mut cache = self.cache.lock().unwrap();
+            if cache.generation() == generation {
+                cache.insert(key.clone(), request.choices(), texts.clone());
+            }
+        }
+        Ok(texts)
+    }
+
+    /// Hands out `texts`, reusing the ids of those already announced.
+    fn items(
+        &self,
+        job: &Arc<Job>,
+        model: &str,
+        texts: Vec<String>,
+        announced: &HashMap<String, String>,
+    ) -> Vec<CompletionItem> {
+        let mut sources = self.sources.lock().unwrap();
+        texts
+            .into_iter()
+            .map(|text| {
+                let uuid = match announced.get(&text) {
+                    Some(uuid) => uuid.clone(),
+                    None => {
+                        let uuid = uuid::Uuid::new_v4().to_string();
+                        if sources.len() >= MAX_SOURCES {
+                            sources.pop_front();
+                        }
+                        sources.push_back(Source {
+                            uuid: uuid.clone(),
+                            job: job.clone(),
+                            model: model.to_string(),
+                            text: text.clone(),
+                        });
+                        uuid
+                    }
+                };
+                item(job, uuid, text)
+            })
+            .collect()
+    }
+
+    async fn completions(
+        &self,
+        id: i64,
+        p: GetCompletionsParams,
+    ) -> Result<Vec<CompletionItem>, String> {
         let Some(job) = self.job(p).await else {
             return Ok(Vec::new());
         };
+        let job = Arc::new(job);
         let session = self.ensure_session().await?;
         let (client, cfg) = self.connection().await;
         let preferred = self.preferences.lock().unwrap().model.clone();
         let model = self
             .models
             .select(&client, &cfg, &session, &preferred, &self.logger());
-        let request = CompletionRequest {
-            model: &model,
-            prompt: documents::prompt_window(job.prefix()),
-            suffix: documents::suffix_window(job.suffix()),
-            language: &job.language,
-            explicit: job.explicit,
+        let key = job.key(&model);
+        let wanted = completion::choices_for(job.explicit);
+        let mut cached = self.cache.lock().unwrap().lookup(&key, wanted);
+        if cached.is_none() {
+            let running = self
+                .prefetch
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|p| p.key == key && wanted == 1)
+                .map(|p| p.done.clone());
+            if let Some(mut done) = running {
+                while done.changed().await.is_ok() {}
+                cached = self.cache.lock().unwrap().lookup(&key, wanted);
+            }
+        }
+        if let Some(texts) = cached {
+            return Ok(self.items(&job, &model, texts, &HashMap::new()));
+        }
+
+        let mut announced = HashMap::new();
+        let texts = self
+            .fetch(&session, &job, &model, |text| {
+                if announced.is_empty() && wanted > 1 {
+                    let items = self.items(&job, &model, vec![text.to_string()], &announced);
+                    announced.insert(text.to_string(), items[0].uuid.clone());
+                    self.send(
+                        json!({"method": "partialCompletions",
+                               "params": {"id": id, "completions": items}})
+                        .to_string(),
+                    );
+                }
+            })
+            .await?;
+        Ok(self.items(&job, &model, texts, &announced))
+    }
+
+    /// Anticipates that the displayed suggestion gets accepted.
+    async fn suggestion_shown(self: &Arc<Self>, uuid: &str) {
+        let Some(session) = self.session.lock().await.clone() else {
+            return;
         };
-        let texts = completion::request_completions(&client, &cfg, &session, &request)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut seen = HashSet::new();
-        Ok(texts
+        // Do not use up a quota on requests which may never be needed.
+        if session.limited_quota {
+            return;
+        }
+        let Some((from, model, suggestion)) = self
+            .sources
+            .lock()
+            .unwrap()
             .iter()
-            .map(|text| text.trim_end())
-            .filter(|text| !text.is_empty() && seen.insert(text.trim()))
-            .map(|text| item(&job, text.to_string()))
-            .collect())
+            .find(|s| s.uuid == uuid)
+            .map(|s| (s.job.clone(), s.model.clone(), s.text.clone()))
+        else {
+            return;
+        };
+        let job = from.accepted(&suggestion);
+        let key = job.key(&model);
+        if self.cache.lock().unwrap().lookup(&key, 1).is_some() {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let (done_tx, done) = watch::channel(());
+        {
+            let mut slot = self.prefetch.lock().unwrap();
+            if slot.as_ref().is_some_and(|p| p.key == key) {
+                return;
+            }
+            if let Some(previous) = slot.replace(Prefetch {
+                key,
+                cancel: cancel.clone(),
+                done,
+                from,
+                suggestion,
+            }) {
+                previous.cancel.cancel();
+            }
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            let work = async {
+                if let Err(e) = state.fetch(&session, &job, &model, |_| {}).await {
+                    state.log("debug", &format!("prefetch failed: {}", e));
+                }
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = work => {}
+            }
+            drop(done_tx);
+        });
     }
 }
 
@@ -281,11 +516,22 @@ async fn dispatch(state: &Arc<AppState>, req: Request) {
         }
         "documentChange" => {
             let p: DocumentChangeParams = params!();
-            state
+            let text = state
                 .documents
                 .lock()
                 .await
                 .change(&p.uri, p.version, p.text);
+            if let Some(text) = text {
+                let mut slot = state.prefetch.lock().unwrap();
+                if slot
+                    .as_ref()
+                    .is_some_and(|f| f.from.uri == p.uri && !f.matches(&text))
+                {
+                    if let Some(prefetch) = slot.take() {
+                        prefetch.cancel.cancel();
+                    }
+                }
+            }
         }
         "documentClose" => {
             let p: DocumentCloseParams = params!();
@@ -296,6 +542,10 @@ async fn dispatch(state: &Arc<AppState>, req: Request) {
             if let Some(t) = state.cancellations.lock().await.get(&p.id) {
                 t.cancel();
             }
+        }
+        "suggestionShown" => {
+            let p: SuggestionShownParams = params!();
+            state.suggestion_shown(&p.uuid).await;
         }
         "checkStatus" | "signInInitiate" | "signInConfirm" | "signOut" | "getCompletions"
         | "listModels" => {
@@ -311,10 +561,10 @@ async fn dispatch(state: &Arc<AppState>, req: Request) {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => Err((ERR_CANCELLED, "cancelled".to_string())),
-                        r = handle_async(&st, &method, params, &cancel) => r,
+                        r = handle_async(&st, id, &method, params, &cancel) => r,
                     }
                 } else {
-                    handle_async(&st, &method, params, &cancel).await
+                    handle_async(&st, id, &method, params, &cancel).await
                 };
                 st.cancellations.lock().await.remove(&id);
                 match result {
@@ -354,6 +604,7 @@ fn status(status: &str, user: &str) -> AsyncResult {
 
 async fn handle_async(
     state: &Arc<AppState>,
+    id: i64,
     method: &str,
     params: Value,
     cancel_token: &CancellationToken,
@@ -454,7 +705,7 @@ async fn handle_async(
         }
         "getCompletions" => {
             let p: GetCompletionsParams = parse(&params).map_err(|e| (ERR_INVALID_PARAMS, e))?;
-            let completions = state.completions(p).await.map_err(internal)?;
+            let completions = state.completions(id, p).await.map_err(internal)?;
             Ok(json!(CompletionsResult { completions }))
         }
         "listModels" => {

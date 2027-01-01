@@ -35,7 +35,7 @@ using namespace Core;
 
 static Q_LOGGING_CATEGORY(copilotClientLog, "qtc.copilotrs.client", QtWarningMsg)
 
-constexpr int requestDelayMs = 500;
+constexpr int requestDelayMs = 100;
 constexpr int cancelledErrorCode = -32800;
 
 namespace CopilotRs::Internal {
@@ -225,6 +225,12 @@ void CopilotClient::handleStdoutLine(const QByteArray &line)
         return;
     }
 
+    if (obj.value("method").toString() == "partialCompletions") {
+        const QJsonObject params = obj.value("params").toObject();
+        handlePartialCompletions(params.value("id").toInt(), params);
+        return;
+    }
+
     const int id = obj.value("id").toInt();
     auto it = m_pendingRequests.find(id);
     if (it == m_pendingRequests.end())
@@ -362,6 +368,7 @@ void CopilotClient::watchEditor(TextEditorWidget *editor)
     connect(editor, &TextEditorWidget::destroyed, this, [this, editor] {
         delete m_scheduledRequests.take(editor);
         m_scheduledPositions.remove(editor);
+        m_suggestionIds.remove(editor);
         m_watchedEditors.remove(editor);
         cancelRunningRequest(editor);
     });
@@ -468,7 +475,8 @@ bool CopilotClient::isStillAt(TextEditorWidget *editor, const RunningRequest &re
 }
 
 static QList<TextSuggestion::Data> toSuggestions(const Completions &completions,
-                                                 QTextDocument *document)
+                                                 QTextDocument *document,
+                                                 QHash<QString, QString> &ids)
 {
     auto toTextPos = [](const TextPos &pos) {
         return Text::Position{pos.line + 1, pos.character};
@@ -502,6 +510,7 @@ static QList<TextSuggestion::Data> toSuggestions(const Completions &completions,
                 range.begin = {c.range.start.line + 1, 0};
             }
         }
+        ids.insert(text, c.uuid);
         suggestions.append({range, toTextPos(c.position), text});
     }
     return suggestions;
@@ -520,6 +529,33 @@ void CopilotClient::showSuggestions(TextEditorWidget *editor,
 {
     editor->insertSuggestion(
         std::make_unique<CyclicSuggestion>(suggestions, editor->document(), current));
+    if (!editor->currentSuggestion())
+        return;
+    const QString uuid = m_suggestionIds.value(editor).value(suggestions.at(current).text);
+    if (!uuid.isEmpty())
+        sendRequest("suggestionShown", {{"uuid", uuid}});
+}
+
+void CopilotClient::handlePartialCompletions(int requestId, const QJsonObject &result)
+{
+    for (auto it = m_runningRequests.begin(); it != m_runningRequests.end(); ++it) {
+        // Alternatives are shown once they are all there.
+        if (it->id != requestId || it->kind != RequestKind::Explicit)
+            continue;
+        TextEditorWidget *editor = it.key();
+        const RunningRequest request = it.value();
+        if (!isStillAt(editor, request) || editor->suggestionVisible())
+            return;
+        QHash<QString, QString> ids;
+        const auto suggestions
+            = toSuggestions(completionsFromJson(result), editor->document(), ids);
+        if (suggestions.isEmpty())
+            return;
+        m_suggestionIds.insert(editor, ids);
+        showSuggestions(editor, suggestions, 0);
+        m_runningRequests[editor].shown = editor->currentSuggestion();
+        return;
+    }
 }
 
 void CopilotClient::handleCompletions(const Completions &result,
@@ -536,7 +572,8 @@ void CopilotClient::handleCompletions(const Completions &result,
         return;
     }
 
-    QList<TextSuggestion::Data> suggestions = toSuggestions(result, editor->document());
+    QHash<QString, QString> ids;
+    QList<TextSuggestion::Data> suggestions = toSuggestions(result, editor->document(), ids);
     if (suggestions.isEmpty())
         return;
 
@@ -555,12 +592,14 @@ void CopilotClient::handleCompletions(const Completions &result,
             if (indexOfText(merged, suggestion.text) < 0)
                 merged.append(suggestion);
         }
+        ids.insert(m_suggestionIds.value(editor));
         suggestions = merged;
         if (request.kind == RequestKind::NextAlternative)
             current = suggestions.size() > 1 ? 1 : 0;
         else if (request.kind == RequestKind::PreviousAlternative)
             current = suggestions.size() - 1;
     }
+    m_suggestionIds.insert(editor, ids);
     showSuggestions(editor, suggestions, current);
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::testutil::{MockServer, TempDir};
+use crate::testutil::{event, MockServer, TempDir};
 
 struct Harness {
     state: Arc<AppState>,
@@ -7,6 +7,7 @@ struct Harness {
     server: MockServer,
     dir: TempDir,
     logs: Vec<(String, String)>,
+    notifications: Vec<Value>,
     next_id: i64,
 }
 
@@ -53,6 +54,7 @@ impl Harness {
             server,
             dir,
             logs: Vec::new(),
+            notifications: Vec::new(),
             next_id: 100,
         };
         harness.response(2).await;
@@ -68,11 +70,13 @@ impl Harness {
     async fn line(&mut self) -> Value {
         let line = self.out.recv().await.unwrap();
         let value: Value = serde_json::from_str(&line).unwrap();
-        if value["method"] == "log" {
-            self.logs.push((
+        match value["method"].as_str() {
+            Some("log") => self.logs.push((
                 value["params"]["level"].as_str().unwrap().to_string(),
                 value["params"]["message"].as_str().unwrap().to_string(),
-            ));
+            )),
+            Some(_) => self.notifications.push(value.clone()),
+            None => {}
         }
         value
     }
@@ -113,6 +117,15 @@ impl Harness {
         .await;
     }
 
+    async fn change(&mut self, name: &str, version: i64, text: &str) {
+        let uri = self.uri(name);
+        self.send(
+            "documentChange",
+            json!({"uri": uri, "version": version, "text": text}),
+        )
+        .await;
+    }
+
     async fn complete_at(&mut self, name: &str, version: i64, line: u32, character: u32) -> i64 {
         let uri = self.uri(name);
         self.send(
@@ -121,6 +134,15 @@ impl Harness {
                    "position": {"line": line, "character": character}}),
         )
         .await
+    }
+
+    /// Requests at the end of a one line file and lets the server answer.
+    async fn suggest(&mut self, name: &str, text: &str, answer: &str) -> (i64, Value) {
+        self.open(name, text).await;
+        let id = self.complete_at(name, 1, 0, text.len() as u32).await;
+        self.server.next().await.complete(&[answer]).await;
+        let response = self.response(id).await;
+        (id, response)
     }
 }
 
@@ -153,6 +175,7 @@ async fn request_parameters() {
             .await;
         let conn = h.server.next().await;
         assert_eq!(conn.path, "/v1/engines/m2/completions");
+        assert!(conn.header("x-copilot-speculative").is_none());
         let body = conn.json();
         assert_eq!(body["n"], n);
         assert_eq!(body["temperature"], temperature);
@@ -161,6 +184,36 @@ async fn request_parameters() {
         conn.complete(&["    x();\n"]).await;
         assert_eq!(texts(&h.response(id).await), ["    x();"]);
     }
+}
+
+#[tokio::test]
+async fn returns_early_and_announces_the_first_choice() {
+    let mut h = Harness::new().await;
+    h.open("a.cpp", "int ").await;
+    let uri = h.uri("a.cpp");
+    let id = h
+        .send(
+            "getCompletions",
+            json!({"uri": uri, "version": 1, "explicit": true,
+                   "position": {"line": 0, "character": 4}}),
+        )
+        .await;
+    let mut conn = h.server.next().await;
+    conn.start_stream().await;
+    conn.chunk(event(1, "second", true).as_bytes()).await;
+    while h.line().await["method"] != "partialCompletions" {}
+    let partial = h.notifications.pop().unwrap();
+    assert_eq!(partial["params"]["id"], id);
+    assert_eq!(partial["params"]["completions"][0]["text"], "second");
+    conn.chunk(event(0, "first", true).as_bytes()).await;
+    conn.chunk(event(2, "third", true).as_bytes()).await;
+    // Neither [DONE] nor the end of the response has been sent.
+    let response = h.response(id).await;
+    assert_eq!(texts(&response), ["first", "second", "third"]);
+    assert_eq!(
+        response["result"]["completions"][1]["uuid"],
+        partial["params"]["completions"][0]["uuid"]
+    );
 }
 
 #[tokio::test]
@@ -184,4 +237,89 @@ async fn cancel_aborts_the_http_request() {
     h.send("cancel", json!({"id": id})).await;
     assert_eq!(h.response(id).await["error"]["code"], ERR_CANCELLED);
     conn.closed().await;
+}
+
+#[tokio::test]
+async fn typing_along_and_undo_are_served_from_the_cache() {
+    let mut h = Harness::new().await;
+    let (_, response) = h.suggest("a.cpp", "int ", "main()").await;
+    assert_eq!(texts(&response), ["main()"]);
+    h.change("a.cpp", 2, "int ma").await;
+    let id = h.complete_at("a.cpp", 2, 0, 6).await;
+    assert_eq!(texts(&h.local_response(id).await), ["in()"]);
+    h.change("a.cpp", 3, "int ").await;
+    let id = h.complete_at("a.cpp", 3, 0, 4).await;
+    assert_eq!(texts(&h.local_response(id).await), ["main()"]);
+    // Text which departs from the suggestion needs a new request.
+    h.change("a.cpp", 4, "int x").await;
+    let id = h.complete_at("a.cpp", 4, 0, 5).await;
+    h.server.next().await.complete(&["y"]).await;
+    assert_eq!(texts(&h.response(id).await), ["y"]);
+    // So does the same text after signing in anew.
+    let id = h.send("signOut", json!({})).await;
+    h.response(id).await;
+    assert!(h
+        .state
+        .cache
+        .lock()
+        .unwrap()
+        .lookup(&cache_key(&h, "int "), 1)
+        .is_none());
+}
+
+fn cache_key(h: &Harness, prefix: &str) -> CacheKey {
+    CacheKey {
+        uri: h.uri("a.cpp"),
+        language: "cpp".into(),
+        model: MODEL.into(),
+        prefix_len: prefix.len(),
+        prefix: prefix.into(),
+        suffix: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn prefetches_what_follows_a_shown_suggestion() {
+    let mut h = Harness::new().await;
+    let (_, response) = h.suggest("a.cpp", "int ", "x = 1;").await;
+    let uuid = response["result"]["completions"][0]["uuid"].clone();
+    h.send("suggestionShown", json!({"uuid": uuid})).await;
+    let conn = h.server.next().await;
+    assert_eq!(conn.header("x-copilot-async"), Some("true"));
+    assert_eq!(conn.header("x-copilot-speculative"), Some("true"));
+    assert_eq!(conn.json()["prompt"], "int x = 1;");
+    assert_eq!(conn.json()["n"], 1);
+    // The suggestion is accepted before the answer is there.
+    h.change("a.cpp", 2, "int x = 1;").await;
+    let id = h.complete_at("a.cpp", 2, 0, 10).await;
+    conn.complete(&[" // one"]).await;
+    let response = h.local_response(id).await;
+    assert_eq!(texts(&response), [" // one"]);
+}
+
+#[tokio::test]
+async fn prefetch_is_cancelled_on_divergence() {
+    let mut h = Harness::new().await;
+    let (_, response) = h.suggest("a.cpp", "int ", "x = 1;").await;
+    let uuid = response["result"]["completions"][0]["uuid"].clone();
+    h.send("suggestionShown", json!({"uuid": uuid})).await;
+    let conn = h.server.next().await;
+    h.change("a.cpp", 2, "int x").await;
+    assert!(h.state.prefetch.lock().unwrap().is_some());
+    h.change("a.cpp", 3, "int y").await;
+    assert!(h.state.prefetch.lock().unwrap().is_none());
+    conn.closed().await;
+}
+
+#[tokio::test]
+async fn no_prefetch_with_a_limited_quota() {
+    let mut h = Harness::with(
+        json!({"limited_user_quotas": {"completions": 5}}),
+        json!({}),
+    )
+    .await;
+    let (_, response) = h.suggest("a.cpp", "int ", "x = 1;").await;
+    let uuid = response["result"]["completions"][0]["uuid"].clone();
+    h.send("suggestionShown", json!({"uuid": uuid})).await;
+    assert!(h.state.prefetch.lock().unwrap().is_none());
 }

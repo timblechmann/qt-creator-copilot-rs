@@ -39,7 +39,7 @@ from the project's settings.
 
 ## Settings
 
-- **Auto request** — request a suggestion automatically 500 ms after you stop
+- **Auto request** — request a suggestion automatically 100 ms after you stop
   typing (on by default). When off, trigger one manually with
   *Request Copilot Suggestion*.
 - **Model** — the completion model to use; *Automatic* takes the service's
@@ -49,6 +49,8 @@ from the project's settings.
   and whether to accept certificates the proxy presents.
 
 Your code context is sent to GitHub's Copilot service to produce suggestions.
+When a suggestion is displayed, the one that would follow it may be requested
+ahead of time (not on the free plan).
 Sign out any time from the settings page; this removes your stored sign-in.
 
 ## License

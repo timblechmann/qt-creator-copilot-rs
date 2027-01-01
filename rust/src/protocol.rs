@@ -164,6 +164,11 @@ pub struct GetCompletionsParams {
     pub explicit: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SuggestionShownParams {
+    pub uuid: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompletionItem {

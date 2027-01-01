@@ -27,13 +27,15 @@ impl DocumentStore {
             },
         );
     }
-    pub fn change(&mut self, uri: &str, version: i64, text: String) {
-        if let Some(doc) = self.docs.get_mut(uri) {
-            if version > doc.version {
-                doc.version = version;
-                doc.text = text.into();
-            }
+    /// Returns the new text, unless the change was ignored.
+    pub fn change(&mut self, uri: &str, version: i64, text: String) -> Option<Arc<str>> {
+        let doc = self.docs.get_mut(uri)?;
+        if version <= doc.version {
+            return None;
         }
+        doc.version = version;
+        doc.text = text.into();
+        Some(doc.text.clone())
     }
     pub fn get(&self, uri: &str) -> Option<&Document> {
         self.docs.get(uri)
@@ -142,11 +144,11 @@ mod tests {
     fn store_open_change_close() {
         let mut s = DocumentStore::default();
         s.open("u".into(), "cpp".into(), 1, "int x;\n".into());
-        s.change("u", 1, "changed\n".into());
+        assert!(s.change("u", 1, "changed\n".into()).is_none());
         assert_eq!(&*s.get("u").unwrap().text, "int x;\n");
-        s.change("u", 2, "changed\n".into());
+        assert!(s.change("u", 2, "changed\n".into()).is_some());
         assert_eq!(&*s.get("u").unwrap().text, "changed\n");
-        s.change("unknown", 3, "x".into());
+        assert!(s.change("unknown", 3, "x".into()).is_none());
         s.close("u");
         assert!(s.get("u").is_none());
     }

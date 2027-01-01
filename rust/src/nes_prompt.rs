@@ -8,6 +8,14 @@ pub const SYSTEM_PROMPT: &str = "Predict the next code edit based on user contex
 Microsoft content policies and avoiding copyright violations. If a request may breach \
 guidelines, reply: \"Sorry, I can't assist with that.\"";
 
+/// The system message asking for the line of the next edit.
+pub const JUMP_SYSTEM_PROMPT: &str = "Your task is to predict the line number where the developer \
+is most likely to make their next edit. If you jump in the current file, just output the line \
+number. If you want to jump to another file, output the filepath (relative to workspace root), \
+colon, then line number. If you don't think anywhere is a good next line jump target, just output \
+the current line number of the cursor. Make sure to output no explanation, reasoning, extra \
+spaces, etc.";
+
 pub const CURSOR: &str = "<|cursor|>";
 
 const LINES_ABOVE: usize = 2;
@@ -15,6 +23,7 @@ const LINES_BELOW: usize = 5;
 const AREA_LINES: usize = 15;
 const PAGE: usize = 10;
 const CURRENT_FILE_TOKENS: usize = 1500;
+const JUMP_FILE_TOKENS: usize = 3000;
 const RECENT_FILES_TOKENS: usize = 2000;
 const HISTORY_TOKENS: usize = 1000;
 const HISTORY_ENTRIES: usize = 25;
@@ -48,8 +57,19 @@ fn tokens(text: &str) -> usize {
     text.len() / 4
 }
 
-fn cost(lines: &[&str]) -> usize {
-    lines.iter().map(|l| tokens(l) + 1).sum()
+/// The tokens of the lines `range`, numbered as for the jump prompt if asked.
+fn cost(lines: &[&str], range: Range<usize>, numbered: bool) -> usize {
+    range
+        .map(|i| {
+            // "{i}| "
+            let number = if numbered {
+                i.checked_ilog10().unwrap_or(0) as usize + 3
+            } else {
+                0
+            };
+            (lines[i].len() + number) / 4 + 1
+        })
+        .sum()
 }
 
 /// Grows the pages holding `range` as far as `budget` reaches. Returns the
@@ -59,17 +79,18 @@ fn pages(
     range: Range<usize>,
     budget: usize,
     leftover_below: bool,
+    numbered: bool,
 ) -> (Range<usize>, Option<usize>) {
-    let page = |i: usize| &lines[i * PAGE..lines.len().min((i + 1) * PAGE)];
+    let page = |i: usize| cost(lines, i * PAGE..lines.len().min((i + 1) * PAGE), numbered);
     let mut first = range.start / PAGE;
     let mut last = range.end.saturating_sub(1).max(range.start) / PAGE;
-    let needed: usize = (first..=last).map(|i| cost(page(i))).sum();
+    let needed: usize = (first..=last).map(page).sum();
     let mut left = None;
     if let Some(available) = budget.checked_sub(needed) {
         let half = available / 2;
         let mut above = half;
         while first > 0 && above > 0 {
-            let Some(rest) = above.checked_sub(cost(page(first - 1))) else {
+            let Some(rest) = above.checked_sub(page(first - 1)) else {
                 break;
             };
             first -= 1;
@@ -77,7 +98,7 @@ fn pages(
         }
         let mut below = half + if leftover_below { above } else { 0 };
         while (last + 1) * PAGE < lines.len() && below > 0 {
-            let Some(rest) = below.checked_sub(cost(page(last + 1))) else {
+            let Some(rest) = below.checked_sub(page(last + 1)) else {
                 break;
             };
             last += 1;
@@ -97,7 +118,7 @@ fn recent_snippets(files: &[RecentFile]) -> String {
         // A wide edit must not use up everything.
         let end = end.max(start + 1).min(start + 3 * PAGE);
         start = start.min(end);
-        let (kept, Some(left)) = pages(&file.lines, start..end, budget, false) else {
+        let (kept, Some(left)) = pages(&file.lines, start..end, budget, false, false) else {
             break;
         };
         budget = left;
@@ -136,8 +157,9 @@ fn diff_history(history: &[(&str, String)]) -> String {
     out
 }
 
-/// The user message, or None if the surroundings of the cursor are too large.
-pub fn user_prompt(input: &Input) -> Option<String> {
+/// What both kinds of requests are told, and the lines of the current file
+/// among it. None if the surroundings of the cursor are too large.
+fn context(input: &Input, budget: usize, numbered: bool) -> Option<(String, Range<usize>)> {
     let Input {
         path,
         lines,
@@ -147,8 +169,8 @@ pub fn user_prompt(input: &Input) -> Option<String> {
     } = *input;
     let area =
         cursor_line.saturating_sub(AREA_LINES)..lines.len().min(cursor_line + AREA_LINES + 1);
-    let budget = CURRENT_FILE_TOKENS.checked_sub(cost(&lines[area.clone()]))?;
-    let (kept, _) = pages(lines, area.clone(), budget, true);
+    let budget = budget.checked_sub(cost(lines, area.clone(), numbered))?;
+    let (kept, _) = pages(lines, area.clone(), budget, true, numbered);
 
     let window = edit_window(lines.len(), cursor_line);
     let cursor_text = lines[cursor_line];
@@ -166,6 +188,28 @@ pub fn user_prompt(input: &Input) -> Option<String> {
     }
     around.push("<|/area_around_code_to_edit|>");
 
+    let current = if numbered {
+        let numbered: Vec<String> = kept.clone().map(|i| format!("{i}| {}", lines[i])).collect();
+        numbered.join("\n")
+    } else {
+        lines[kept.clone()].join("\n")
+    };
+    let context = format!(
+        "```\n<|recently_viewed_code_snippets|>\n{}\n<|/recently_viewed_code_snippets|>\n\n\
+         <|current_file_content|>\ncurrent_file_path: {path}\n{current}\n\
+         <|/current_file_content|>\n\n\
+         <|edit_diff_history|>\n{}\n<|/edit_diff_history|>\n\n{}\n```",
+        recent_snippets(&input.recent),
+        diff_history(&input.history),
+        around.join("\n"),
+    );
+    Some((context, kept))
+}
+
+/// The user message, or None if the surroundings of the cursor are too large.
+pub fn user_prompt(input: &Input) -> Option<String> {
+    let path = input.path;
+    let (context, _) = context(input, CURRENT_FILE_TOKENS, false)?;
     let post_script = format!(
         "The developer was working on a section of code within the tags `code_to_edit` in the \
          file located at `{path}`. Using the given `recently_viewed_code_snippets`, \
@@ -178,15 +222,13 @@ pub fn user_prompt(input: &Input) -> Option<String> {
          include the line numbers or the form #| in your response. Do not skip any lines. Do not \
          be lazy."
     );
-    Some(format!(
-        "```\n<|recently_viewed_code_snippets|>\n{}\n<|/recently_viewed_code_snippets|>\n\n\
-         <|current_file_content|>\ncurrent_file_path: {path}\n{}\n<|/current_file_content|>\n\n\
-         <|edit_diff_history|>\n{}\n<|/edit_diff_history|>\n\n{}\n```\n\n{post_script}",
-        recent_snippets(&input.recent),
-        lines[kept].join("\n"),
-        diff_history(&input.history),
-        around.join("\n"),
-    ))
+    Some(format!("{context}\n\n{post_script}"))
+}
+
+/// The user message asking for the next edit's line, and the lines of the
+/// current file it shows, whose numbers are 0-based.
+pub fn jump_prompt(input: &Input) -> Option<(String, Range<usize>)> {
+    context(input, JUMP_FILE_TOKENS, true)
 }
 
 /// Files which commonly hold secrets. Their content is never context.
@@ -222,12 +264,22 @@ mod tests {
         assert_eq!(edit_window(100, 10), 8..16);
         assert_eq!(edit_window(3, 0), 0..3);
         let lines = vec!["x"; 100];
-        assert_eq!(pages(&lines, 40..50, 10, false).0, 40..50);
-        assert_eq!(pages(&lines, 40..50, 30, false).0, 30..60);
-        assert_eq!(pages(&lines, 40..50, 9, false), (40..50, None));
+        assert_eq!(pages(&lines, 40..50, 10, false, false).0, 40..50);
+        assert_eq!(pages(&lines, 40..50, 30, false, false).0, 30..60);
+        assert_eq!(pages(&lines, 40..50, 9, false, false), (40..50, None));
         // What is not used above goes below.
-        assert_eq!(pages(&lines, 0..10, 30, true).0, 0..30);
-        assert_eq!(pages(&lines, 0..10, 30, false).0, 0..20);
+        assert_eq!(pages(&lines, 0..10, 30, true, false).0, 0..30);
+        assert_eq!(pages(&lines, 0..10, 30, false, false).0, 0..20);
+    }
+
+    #[test]
+    fn numbers_cost_tokens() {
+        let lines = vec!["xx"; 200];
+        assert_eq!(cost(&lines, 0..4, false), 4);
+        // "0| xx" and "100| xx".
+        assert_eq!(cost(&lines, 0..1, true), 2);
+        assert_eq!(cost(&lines, 100..101, true), 2);
+        assert_eq!(cost(&["xxxx"; 101], 100..101, true), 3);
     }
 
     #[test]

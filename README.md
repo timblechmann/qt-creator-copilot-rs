@@ -71,25 +71,37 @@ rewrites and deletions a few lines around the cursor. The lines to be replaced
 are highlighted, the new ones are previewed below them, and a mark appears in
 the margin.
 
+If there is nothing to change around the cursor, Copilot is asked where in the
+file you are likely to edit next, and for the edit at that place. It is often
+out of view; a hint at the cursor's line then names the line of the edit.
+
 - **Tab** goes to the edit if the cursor is elsewhere, and applies it if the
   cursor is on the edited lines. One undo step takes it back.
 - **Esc** dismisses it.
 
-Both keys keep their usual meaning while the edit is scrolled out of view.
+With the hint, **Tab** goes to the edit, where a second **Tab** applies it, and
+**Esc** dismisses it. *Go Back* (Alt+Left) returns to where you were. Moving the
+cursor off the hint's line removes the hint. Without it, both keys keep their
+usual meaning while the edit is out of view.
 
 A completion at the cursor goes first: no next edit is shown while there is one.
 Requests are made after you edit, or when you move the cursor near a recent
 edit, and only with *Auto request* on (*Request Copilot Suggestion* asks for
 both at any time). With FakeVim, Tab and Esc keep their meaning in command mode.
 
-Each request sends the file you are editing (up to about 1500 tokens around the
-cursor), its path within the project and your recent edits. With *Use context
-from other open files* on, it also sends your recent edits to other open files
-and the code around them. Content exclusion applies as for completions, plain
-text files and files which commonly hold secrets (such as `.env` or private
-keys) are never used as context for other files.
+Finding an edit away from the cursor takes up to two further requests, which
+send the same as below, with up to about 3000 tokens of the file to ask for the
+place.
 
-Next edit suggestions need a model the service offers to your account for this.
+Each request sends the file you are editing (up to about 1500 tokens around the
+cursor or the predicted place), its path within the project and your recent
+edits. With *Use context from other open files* on, it also sends your recent
+edits to other open files and the code around them. Content exclusion applies as
+for completions, plain text files and files which commonly hold secrets (such as
+`.env` or private keys) are never used as context for other files.
+
+Next edit suggestions need a model the service offers to your account for this,
+and another one to predict the place of edits away from the cursor.
 They are not available on plans with a limited quota, such as the free plan, as
 the requests would use it up without you asking.
 

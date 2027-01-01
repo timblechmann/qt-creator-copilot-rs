@@ -1,5 +1,5 @@
 use super::*;
-use crate::nes_prompt::SYSTEM_PROMPT;
+use crate::nes_prompt::{JUMP_SYSTEM_PROMPT, SYSTEM_PROMPT};
 
 const NES_MODEL: &str = "nes-1";
 
@@ -391,5 +391,359 @@ async fn another_version_of_the_document_gets_nothing() {
     let mut h = ready().await;
     renamed(&mut h).await;
     let id = request(&mut h, "main.cpp", 1, 0, 5).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+}
+
+const JUMP_MODEL: &str = "jump-1";
+
+/// `count` indented lines, `line {i};`.
+fn numbered(count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("    line {i};")).collect()
+}
+
+async fn serve_both_models(h: &mut Harness) {
+    let conn = h.server.next().await;
+    assert_eq!(conn.path, "/proxy/models");
+    conn.ok(models(&[
+        ("CursorJumpChat", JUMP_MODEL, ""),
+        ("NESChat", NES_MODEL, "xtab275"),
+        ("CursorJumpChat", "jump-2", ""),
+    ]))
+    .await;
+}
+
+/// Answers the request for a rewrite with the lines unchanged.
+async fn nothing_to_edit(h: &mut Harness) {
+    let conn = chat(h).await;
+    let window = conn.json()["prediction"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    stream(conn, &window, Some("stop")).await;
+}
+
+async fn jump_chat(h: &mut Harness) -> Conn {
+    let conn = chat(h).await;
+    assert_eq!(conn.json()["model"], JUMP_MODEL);
+    conn
+}
+
+/// Answers the request for a rewrite with `from` replaced by `to`.
+async fn edit_window_of(h: &mut Harness, from: &str, to: &str) {
+    let conn = chat(h).await;
+    assert_eq!(conn.json()["model"], NES_MODEL);
+    let window = conn.json()["prediction"]["content"]
+        .as_str()
+        .unwrap()
+        .replace(from, to);
+    stream(conn, &window, Some("stop")).await;
+}
+
+/// `main.cpp` with 100 lines and the request at its start, up to the question
+/// for the next line.
+async fn asked_where(h: &mut Harness) -> (i64, Conn) {
+    h.open("main.cpp", &numbered(100).join("\n")).await;
+    let id = request(h, "main.cpp", 1, 0, 0).await;
+    serve_both_models(h).await;
+    nothing_to_edit(h).await;
+    (id, jump_chat(h).await)
+}
+
+fn edited_line_62() -> Option<(u64, u64, String)> {
+    Some((62, 63, "    row 62;\n".to_string()))
+}
+
+#[tokio::test]
+async fn the_next_edit_away_from_the_cursor() {
+    let lines = numbered(100);
+    let mut h = ready().await;
+    let (id, conn) = asked_where(&mut h).await;
+    assert_eq!(conn.header("authorization"), Some("Bearer session"));
+    let body = conn.json();
+    assert_eq!(body["max_tokens"], 40);
+    assert_eq!(body["stream"], true);
+    assert!(body.get("prediction").is_none());
+    assert_eq!(body["messages"][0]["content"], JUMP_SYSTEM_PROMPT);
+    let prompt = prompt_of(&conn);
+    // The file is numbered from 0, the area around the cursor is not.
+    let current = "<|current_file_content|>\ncurrent_file_path: main.cpp\n0|     line 0;\n\
+                   1|     line 1;\n";
+    assert!(prompt.contains(current), "{prompt}");
+    assert!(
+        prompt.contains("99|     line 99;\n<|/current_file_content|>"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("<|code_to_edit|>\n<|cursor|>    line 0;\n    line 1;\n"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.ends_with("<|/area_around_code_to_edit|>\n```"),
+        "{prompt}"
+    );
+    stream(conn, "<think>hm</think>\n60", Some("stop")).await;
+
+    let conn = chat(&mut h).await;
+    let body = conn.json();
+    assert_eq!(body["model"], NES_MODEL);
+    assert_eq!(body["messages"][0]["content"], SYSTEM_PROMPT);
+    assert_eq!(body["prediction"]["content"], lines[58..66].join("\n"));
+    let prompt = prompt_of(&conn);
+    assert!(prompt.contains("\n    <|cursor|>line 60;\n"), "{prompt}");
+    let reply = lines[58..66].join("\n").replace("line 62", "row 62");
+    stream(conn, &reply, Some("stop")).await;
+    let response = h.response(id).await;
+    assert_eq!(edit_of(&response), edited_line_62());
+
+    // Neither question is asked again for the same text and window.
+    let id = request(&mut h, "main.cpp", 1, 0, 3).await;
+    assert_eq!(edit_of(&h.local_response(id).await), edited_line_62());
+    let dismissed = response["result"]["edit"]["id"].clone();
+    h.send("nextEditDismissed", json!({"id": dismissed})).await;
+    let id = request(&mut h, "main.cpp", 1, 0, 0).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    // Nor is the dismissed edit offered again.
+    let id = request(&mut h, "main.cpp", 1, 20, 0).await;
+    nothing_to_edit(&mut h).await;
+    stream(jump_chat(&mut h).await, "60", Some("stop")).await;
+    edit_window_of(&mut h, "line 62", "row 62").await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+}
+
+#[tokio::test]
+async fn one_jump_per_request() {
+    let mut h = ready().await;
+    let (id, conn) = asked_where(&mut h).await;
+    stream(conn, "60", Some("stop")).await;
+    nothing_to_edit(&mut h).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    // The outcome is kept, too.
+    let id = request(&mut h, "main.cpp", 1, 0, 2).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+}
+
+#[tokio::test]
+async fn no_jump_without_an_answer_for_the_cursor() {
+    for (reply, reason) in [("x", Some("length")), ("x", None)] {
+        let mut h = ready().await;
+        h.open("main.cpp", &numbered(100).join("\n")).await;
+        let id = request(&mut h, "main.cpp", 1, 0, 0).await;
+        serve_both_models(&mut h).await;
+        stream(chat(&mut h).await, reply, reason).await;
+        assert_eq!(edit_of(&h.local_response(id).await), None);
+    }
+    let mut h = ready().await;
+    h.open("main.cpp", &numbered(100).join("\n")).await;
+    let id = request(&mut h, "main.cpp", 1, 0, 0).await;
+    serve_both_models(&mut h).await;
+    chat(&mut h).await.reply("500 Oops", "").await;
+    assert!(h.local_response(id).await.get("error").is_some());
+}
+
+#[tokio::test]
+async fn jumps_to_nowhere() {
+    // Line 3 was just asked about, and there is no line 100.
+    for answer in [
+        "somewhere",
+        "",
+        "100",
+        "3",
+        "0",
+        "other.cpp:60",
+        "<think>60",
+        "<think>60</think>",
+    ] {
+        let mut h = ready().await;
+        let (id, conn) = asked_where(&mut h).await;
+        stream(conn, answer, Some("stop")).await;
+        assert_eq!(edit_of(&h.local_response(id).await), None, "{answer:?}");
+    }
+    // Lines of the file which the model has not been shown.
+    let mut h = ready().await;
+    h.open("main.cpp", &numbered(2000).join("\n")).await;
+    let id = request(&mut h, "main.cpp", 1, 0, 0).await;
+    serve_both_models(&mut h).await;
+    nothing_to_edit(&mut h).await;
+    let conn = jump_chat(&mut h).await;
+    assert!(!prompt_of(&conn).contains("line 1500;"));
+    stream(conn, "1500", Some("stop")).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+}
+
+#[tokio::test]
+async fn an_edit_taking_back_the_last_one_is_no_jump_target() {
+    let mut lines = numbered(100);
+    let mut h = ready().await;
+    h.open("main.cpp", &lines.join("\n")).await;
+    lines[60] = "    changed;".into();
+    h.change("main.cpp", 2, &lines.join("\n")).await;
+    let id = request(&mut h, "main.cpp", 2, 0, 0).await;
+    serve_both_models(&mut h).await;
+    nothing_to_edit(&mut h).await;
+    stream(jump_chat(&mut h).await, "60", Some("stop")).await;
+    edit_window_of(&mut h, "changed;", "line 60;").await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+}
+
+#[tokio::test]
+async fn no_jump_without_a_model_for_it() {
+    let mut h = ready().await;
+    renamed(&mut h).await;
+    let id = request(&mut h, "main.cpp", 2, 0, 5).await;
+    serve_models(&mut h).await;
+    nothing_to_edit(&mut h).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    let id = request(&mut h, "main.cpp", 2, 2, 0).await;
+    // The window is the same.
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    h.change("main.cpp", 3, "int y;\nint b;\nint c;\n").await;
+    let id = request(&mut h, "main.cpp", 3, 0, 5).await;
+    nothing_to_edit(&mut h).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    let logged: Vec<_> = h
+        .logs
+        .iter()
+        .filter(|(_, m)| m.contains("predicting their place"))
+        .collect();
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].0, "debug");
+}
+
+#[tokio::test]
+async fn an_unknown_endpoint_turns_jumps_off() {
+    let mut h = ready().await;
+    let (id, conn) = asked_where(&mut h).await;
+    conn.reply("404 Not Found", "").await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    let id = request(&mut h, "main.cpp", 1, 20, 0).await;
+    nothing_to_edit(&mut h).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    // Until the account or the settings change.
+    h.state.next_edits.clear();
+    let id = request(&mut h, "main.cpp", 1, 20, 0).await;
+    serve_both_models(&mut h).await;
+    nothing_to_edit(&mut h).await;
+    stream(jump_chat(&mut h).await, "60", Some("stop")).await;
+    nothing_to_edit(&mut h).await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+}
+
+#[tokio::test]
+async fn a_failed_jump_is_asked_for_again() {
+    let mut h = ready().await;
+    let (id, conn) = asked_where(&mut h).await;
+    conn.reply("500 Oops", "").await;
+    let response = h.local_response(id).await;
+    assert_eq!(edit_of(&response), None);
+    let id = request(&mut h, "main.cpp", 1, 0, 0).await;
+    nothing_to_edit(&mut h).await;
+    stream(jump_chat(&mut h).await, "60", Some("stop")).await;
+    chat(&mut h).await.reply("500 Oops", "").await;
+    assert_eq!(edit_of(&h.local_response(id).await), None);
+    let id = request(&mut h, "main.cpp", 1, 0, 0).await;
+    nothing_to_edit(&mut h).await;
+    stream(jump_chat(&mut h).await, "60", Some("stop")).await;
+    edit_window_of(&mut h, "line 62", "row 62").await;
+    assert_eq!(edit_of(&h.response(id).await), edited_line_62());
+}
+
+#[tokio::test]
+async fn cancel_aborts_either_request_of_a_jump() {
+    let mut h = ready().await;
+    let (id, mut conn) = asked_where(&mut h).await;
+    conn.start_stream().await;
+    h.send("cancel", json!({"id": id})).await;
+    assert_eq!(h.response(id).await["error"]["code"], ERR_CANCELLED);
+    conn.closed().await;
+
+    let id = request(&mut h, "main.cpp", 1, 0, 0).await;
+    nothing_to_edit(&mut h).await;
+    stream(jump_chat(&mut h).await, "60", Some("stop")).await;
+    let mut conn = chat(&mut h).await;
+    conn.start_stream().await;
+    // Superseding does the same.
+    let second = request(&mut h, "main.cpp", 1, 20, 0).await;
+    assert_eq!(h.response(id).await["error"]["code"], ERR_CANCELLED);
+    conn.closed().await;
+    let mut conn = chat(&mut h).await;
+    conn.start_stream().await;
+    h.send("cancel", json!({"id": second})).await;
+    assert_eq!(h.response(second).await["error"]["code"], ERR_CANCELLED);
+    conn.closed().await;
+}
+
+/// Requests in `main.cpp` of `h` and returns the bodies of both requests
+/// following the one for the cursor.
+async fn sent_by_a_jump(h: &mut Harness) -> [String; 2] {
+    let mut lines = numbered(100);
+    h.open("main.cpp", &lines.join("\n")).await;
+    lines[0] = "    int x;".into();
+    h.change("main.cpp", 2, &lines.join("\n")).await;
+    let id = request(h, "main.cpp", 2, 0, 5).await;
+    serve_both_models(h).await;
+    nothing_to_edit(h).await;
+    let conn = jump_chat(h).await;
+    let first = conn.body.clone();
+    stream(conn, "60", Some("stop")).await;
+    let conn = chat(h).await;
+    let second = conn.body.clone();
+    stream(conn, "", Some("stop")).await;
+    h.response(id).await;
+    [first, second]
+}
+
+#[tokio::test]
+async fn a_jump_sends_only_what_may_be_sent() {
+    let mut h = ready().await;
+    for (name, language) in [("notes.txt", "plaintext"), (".env", "shellscript")] {
+        let params = json!({"uri": h.uri(name), "languageId": language, "relativePath": name,
+                            "version": 1, "text": "SECRET=1\n"});
+        let id = h.send("documentOpen", params).await;
+        h.response(id).await;
+        h.change(name, 2, "SECRET=2\n").await;
+    }
+    h.open("other.cpp", "void other();\n").await;
+    h.change("other.cpp", 2, "void VISIBLE();\n").await;
+    for body in sent_by_a_jump(&mut h).await {
+        assert!(body.contains("VISIBLE"), "{body}");
+        for part in ["SECRET", "notes.txt", ".env"] {
+            assert!(!body.contains(part), "{part}: {body}");
+        }
+    }
+
+    let mut h = harness(json!({}), json!({"useOpenFileContext": false})).await;
+    h.open("other.cpp", "void other();\n").await;
+    h.change("other.cpp", 2, "void SECRET();\n").await;
+    for body in sent_by_a_jump(&mut h).await {
+        assert!(!body.contains("SECRET"), "{body}");
+        assert!(!body.contains("other.cpp"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_jump_respects_content_exclusion() {
+    let mut h = excluding().await;
+    h.open("secret.cpp", "void f(SECRET);\n").await;
+    h.change("secret.cpp", 2, "void f(SECRET2);\n").await;
+    let mut lines = numbered(100);
+    h.open("main.cpp", &lines.join("\n")).await;
+    lines[0] = "    int x;".into();
+    h.change("main.cpp", 2, &lines.join("\n")).await;
+    let id = request(&mut h, "main.cpp", 2, 0, 5).await;
+    let conn = h.server.next().await;
+    assert!(conn.path.contains("content_exclusion"), "{}", conn.path);
+    conn.ok(exclusion_rules(&["secret.*"])).await;
+    serve_both_models(&mut h).await;
+    nothing_to_edit(&mut h).await;
+    let conn = jump_chat(&mut h).await;
+    assert!(!conn.body.contains("SECRET"), "{}", conn.body);
+    assert!(!conn.body.contains("secret.cpp"), "{}", conn.body);
+    stream(conn, "60", Some("stop")).await;
+    let conn = chat(&mut h).await;
+    assert!(!conn.body.contains("SECRET"), "{}", conn.body);
+    stream(conn, "", Some("stop")).await;
+    h.response(id).await;
+    // The excluded file itself gets nothing.
+    let id = request(&mut h, "secret.cpp", 2, 0, 0).await;
     assert_eq!(edit_of(&h.local_response(id).await), None);
 }

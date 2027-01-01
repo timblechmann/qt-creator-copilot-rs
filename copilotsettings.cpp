@@ -87,9 +87,9 @@ CopilotSettings::CopilotSettings()
     nextEditSuggestions.setLabelText(Tr::tr("Suggest next edits"));
     nextEditSuggestions.setDefaultValue(true);
     nextEditSuggestions.setToolTip(
-        Tr::tr("After you edit a file, preview the change likely to follow nearby, including "
-               "rewrites and deletions. Press Tab to go there and apply it, or Esc to dismiss "
-               "it. This sends additional requests."));
+        Tr::tr("After you edit a file, preview the change likely to follow, near the cursor "
+               "or elsewhere in the file, including rewrites and deletions. Press Tab to go "
+               "there and apply it, or Esc to dismiss it. This sends additional requests."));
 
     proxy.setDisplayName(Tr::tr("Proxy"));
     proxy.setDisplayStyle(StringAspect::DisplayStyle::LineEditDisplay);

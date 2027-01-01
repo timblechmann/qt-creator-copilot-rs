@@ -21,6 +21,27 @@ impl LineEdit {
     }
 }
 
+/// The line of the current file the reply asks to jump to. It is a 0-based
+/// number of one of the `shown` lines, outside of the `window` already asked
+/// about. Other files are not followed.
+pub fn jump_line(
+    reply: &str,
+    shown: std::ops::Range<usize>,
+    window: std::ops::Range<usize>,
+) -> Option<usize> {
+    let mut rest = reply;
+    let mut text = String::new();
+    // Reasoning is not part of the answer, which an unclosed block swallows.
+    while let Some((before, block)) = rest.split_once("<think>") {
+        text.push_str(before);
+        rest = block.split_once("</think>")?.1;
+    }
+    text.push_str(rest);
+    let text = text.trim();
+    let line: usize = text.parse().ok()?;
+    (line.to_string() == text && shown.contains(&line) && !window.contains(&line)).then_some(line)
+}
+
 /// The lines of the reply, or None if it is not a rewrite of the window.
 fn reply_lines<'a>(window: &[&'a str], reply: &'a str) -> Option<Vec<&'a str>> {
     if reply.trim().is_empty() || reply.trim_start().starts_with("Sorry, I can't assist") {
@@ -254,6 +275,42 @@ mod tests {
         let lines = ["a", "b", "c"];
         assert_eq!(parse(&lines, 0..2, "a\nb\nc", |_| true), None);
         assert_eq!(parse(&lines, 0..2, "a\nb\nd", |_| true).unwrap().start, 2);
+    }
+
+    #[test]
+    fn jump_lines() {
+        let jump = |reply| jump_line(reply, 10..50, 20..28);
+        for (reply, line) in [
+            ("10", 10),
+            (" 49\n", 49),
+            ("19", 19),
+            ("28", 28),
+            ("<think>30 or\n40?</think>\n40", 40),
+            ("<think></think><think>11</think> 12", 12),
+        ] {
+            assert_eq!(jump(reply), Some(line), "{reply:?}");
+        }
+        for reply in [
+            "",
+            "line 30",
+            "30.",
+            "+30",
+            "030",
+            "-1",
+            "30 31",
+            "9",
+            "50",
+            "99999999999999999999999",
+            "20",
+            "27",
+            "other.cpp:30",
+            "main.cpp:30",
+            "<think>30",
+            "<think>30</think>",
+            "30<think>",
+        ] {
+            assert_eq!(jump(reply), None, "{reply:?}");
+        }
     }
 
     #[test]
